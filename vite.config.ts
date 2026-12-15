@@ -8,6 +8,9 @@ declare const process: { env: { VITE_HTTPS?: string; VITE_BASE_PATH?: string } }
 export default defineConfig(({ mode }) => ({
   base: process.env.VITE_BASE_PATH || '/',
   worker: { format: 'es' },
+  // Offline reviews are complete HTML documents with embedded private video.
+  // Restrict dependency discovery to the actual app entry.
+  optimizeDeps: { entries: ['index.html'] },
   plugins: [
     react(),
     {
@@ -66,5 +69,13 @@ export default defineConfig(({ mode }) => ({
     },
     ...(mode === 'https' || process.env.VITE_HTTPS === 'true' ? [basicSsl()] : []),
   ],
-  server: { host: true, port: 5173 },
+  server: {
+    host: true,
+    port: 5173,
+    watch: { ignored: ['**/视频素材', '**/视频素材/**'] },
+    fs: {
+      // Preserve Vite's default deny list and exclude local practice material.
+      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/视频素材/**'],
+    },
+  },
 }))
