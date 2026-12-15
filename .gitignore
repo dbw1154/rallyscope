@@ -7,3 +7,12 @@ dist-ssr/
 .env.*
 .DS_Store
 Thumbs.db
+
+# Private local practice footage and verification exports
+/视频素材/
+*.mp4
+*.mov
+*.webm
+*.m4v
+*.mkv
+*.avi

@@ -2,6 +2,8 @@
   Cache-Control: public, max-age=31536000, immutable
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
+/assets/portable-v3.txt
+  Cache-Control: no-cache
 /sw.js
   Cache-Control: no-cache
 /offline-assets.js

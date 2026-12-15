@@ -1,336 +1,349 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { Home } from './components/Home'
+import { Undo2 } from 'lucide-react'
 import {
-  CoachingCard, CourtMinimap, FullAnalysisModal, KineticChainPanel, LiveCameraView,
-  MainPlayer, MetricsCard, TopBar, UploadAnalyzerModal,
+  CoachingCard,
+  Correction,
+  CourtMinimap,
+  FullAnalysisModal,
+  KineticChainPanel,
+  LiveCameraView,
+  MainPlayer,
+  MetricsCard,
+  TopBar,
+  UploadAnalyzerModal,
 } from './components'
+import type { Completed } from './components/UploadAnalyzerModal'
 import { createDemoSession } from './data/demoSession'
 import { MobileShareBanner } from './components/MobileShareBanner'
-import {
-  analyzeUploadedVideo, classifyShotType, classifySwingPhase, DEFAULT_COURT_CALIBRATION,
-  detectBallInFrame, LiveSessionRecorder, projectImageToCourt, RealtimePoseEngine,
-} from './engine'
-import type {
-  AnalysisSession, LiveAnalysisState, Point2D, PoseLandmark, ShotRecord, SwingPhase,
-} from './types/analysis'
+import { poseAt, revise, type Contact } from './engine/timeline'
+import type { AnalysisSession, ShotRecord } from './types/analysis'
 
-function download(session: AnalysisSession) {
-  const data = JSON.stringify({ ...session, videoUrl: undefined }, null, 2)
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
-  link.download = 'rallyscope-analysis.json'
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-}
+type Screen = 'review' | 'live' | 'summary' | 'upload' | 'edit'
+const demo = (): Completed => ({ session: createDemoSession() })
 
-export default function App() {
-  const [session, setSession] = useState(createDemoSession)
-  const [screen, setScreen] = useState<'review' | 'live' | 'upload' | 'summary'>('review')
-  const [currentTime, setCurrentTime] = useState(0)
-  const [isPlaying, setPlaying] = useState(false)
-  const [playbackRate, setRate] = useState(1)
-  const [replay, setReplay] = useState<ShotRecord | null>(null)
-  const [muted, setMuted] = useState(true)
-  const [showTrajectory, setTrajectory] = useState(true)
-  const [showSkeleton, setSkeleton] = useState(true)
+export default function App({ initial }: { initial?: Completed }) {
+  const [result, setResult] = useState<Completed>(initial ?? demo)
+  const [home, setHome] = useState(!initial)
+  const { session, scan } = result
+  const [screen, setScreen] = useState<Screen>('review')
+  const [recording, setRecording] = useState<{ blob: Blob; lefty: boolean }>()
+  const [undo, setUndo] = useState<AnalysisSession>()
+  const [time, setTime] = useState(() => session.shots[0]?.contactTime ?? 0)
+  const [playing, setPlaying] = useState(false)
+  const [rate, setRate] = useState(1)
+  const [loop, setLoop] = useState<ShotRecord>()
+  const [show, setShow] = useState(true)
+  const [warning, setWarning] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
-  const clock = useRef(0)
-  const { videoUrl, shots, duration } = session
-
-  useEffect(() => () => {
-    if (videoUrl?.startsWith('blob:')) URL.revokeObjectURL(videoUrl)
-  }, [videoUrl])
-
-  // Keep the last shot selected through gaps. A shared boundary belongs to the next shot.
-  const activeShot = shots.reduce((last, shot) => shot.startTime <= currentTime ? shot : last, shots[0])
-  const currentPoseFrame = activeShot.poseFrames.reduce((best, frame) =>
-    Math.abs(frame.time - currentTime) < Math.abs(best.time - currentTime) ? frame : best,
-    activeShot.poseFrames[0])
-
-  useEffect(() => {
-    if (!isPlaying) return
-    const video = videoRef.current
-    let previous = performance.now()
-    let raf: number
-    function tick(now: number) {
-      const elapsed = Math.max(0, now - previous) / 1000
-      previous = now
-      let time = video ? video.currentTime : clock.current + elapsed * playbackRate
-      if (replay && (time >= replay.endTime || video?.ended)) {
-        time = replay.startTime
-        if (video) {
-          video.currentTime = time
-          if (video.paused) void video.play().catch(() => setPlaying(false))
-        }
-      } else if (video?.ended || (video && time >= duration)) {
-        time = 0
-        video.currentTime = 0
-        setPlaying(false)
-      } else if (!video) {
-        time %= duration
-      }
-      clock.current = time
-      setCurrentTime(time)
-      raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [isPlaying, playbackRate, duration, replay, videoUrl])
-
-  function seek(time: number) {
-    if (replay) {
-      setReplay(null)
-      setRate(1)
-    }
-    clock.current = time
-    setCurrentTime(time)
-    if (videoRef.current) videoRef.current.currentTime = time
-  }
-
-  function selectShot(id: number) {
-    const shot = shots.find(s => s.id === id)
-    if (shot) seek(shot.startTime)
-  }
-
-  function open(screen: 'upload' | 'summary' | 'live') {
+  const clock = useRef(time)
+  const { shots, videoUrl, duration } = session
+  const shot: ShotRecord | undefined = loop ?? shots.reduce((a, b) => (b.startTime <= time ? b : a), shots[0])
+  const frame = poseAt(session.timeline ?? shot?.poseFrames ?? [], time)
+  const free = session.courtCalibration.mode === 'free'
+  useEffect(
+    () => () => {
+      if (videoUrl?.startsWith('blob:')) URL.revokeObjectURL(videoUrl)
+    },
+    [videoUrl],
+  )
+  const pause = useCallback(() => {
     setPlaying(false)
-    if (replay) setRate(1)
-    setReplay(null)
-    setScreen(screen)
-  }
-
-  const stopOnError = useCallback(() => setPlaying(false), [])
-
-  function load(next: AnalysisSession) {
-    const first = next.shots[0]
-    if (!first) {
-      if (next.videoUrl?.startsWith('blob:') && next.videoUrl !== videoUrl) URL.revokeObjectURL(next.videoUrl)
+    videoRef.current?.pause()
+  }, [])
+  const resetLoop = useCallback(() => {
+    setLoop(undefined)
+    if (loop) setRate(1)
+  }, [loop])
+  const seek = useCallback(
+    (t: number) => {
+      pause()
+      resetLoop()
+      const next = Math.max(0, Math.min(t, duration))
+      clock.current = next
+      if (videoRef.current && videoRef.current.readyState >= 1) videoRef.current.currentTime = next
+      setTime(next)
+    },
+    [duration, pause, resetLoop],
+  )
+  const select = useCallback(
+    (s: ShotRecord) => {
+      seek(s.contactTime)
       setScreen('review')
+    },
+    [seek],
+  )
+  const review = useCallback(
+    (t: number) => {
+      seek(t)
+      document.querySelector('.player')?.scrollIntoView({ block: 'nearest' })
+    },
+    [seek],
+  )
+  function open(s: Screen) {
+    pause()
+    resetLoop()
+    setRecording(undefined)
+    setScreen(s)
+  }
+  function load(data: Completed) {
+    const next = data.session
+    setHome(false)
+    setResult(data)
+    pause()
+    setLoop(undefined)
+    setRate(1)
+    setRecording(undefined)
+    setScreen('review')
+    setUndo(undefined)
+    setWarning('')
+    const first = next.shots[0]?.contactTime ?? 0
+    clock.current = first
+    setTime(first)
+    if (next === session) seek(first)
+    window.scrollTo(0, 0)
+  }
+  useEffect(() => {
+    const v = videoRef.current
+    if (v) v.playbackRate = rate
+    if (!playing) {
+      v?.pause()
       return
     }
-    setSession(next)
-    setPlaying(false)
-    setReplay(null)
-    setRate(1)
-    clock.current = first.startTime
-    setCurrentTime(clock.current)
-    setScreen('review')
-  }
-
-  const close = () => setScreen('review')
-  const onExport = () => download(session)
-  if (screen === 'live') return <LiveCapture onBack={close} onComplete={load}/>
-
-  return <main className="safe-area mx-auto max-w-3xl">
-    <div className="space-y-3 px-3 pb-6 sm:px-5">
-      <MobileShareBanner/>
-      <TopBar sourceType={session.sourceType} onLive={() => open('live')}
-        onUpload={() => open('upload')} onFullAnalysis={() => open('summary')} onExport={onExport}/>
-      <MainPlayer key={session.id} session={session} shot={activeShot} currentPoseFrame={currentPoseFrame}
-        videoRef={videoRef} currentTime={currentTime} isPlaying={isPlaying} muted={muted}
-        playbackRate={playbackRate} showTrajectory={showTrajectory}
-        onToggleTrajectory={() => setTrajectory(!showTrajectory)} onToggleMute={() => setMuted(!muted)}
-        onPlaybackError={stopOnError}
-        onTogglePlay={() => {
-          if (currentTime >= duration) seek(0)
-          setPlaying(!isPlaying)
-        }}
-        onPlaybackRateChange={rate => { setReplay(null); setRate(rate) }}
-        onSelectShot={selectShot} onSeek={seek}/>
-      <KineticChainPanel shot={activeShot} currentPoseFrame={currentPoseFrame} videoRef={videoRef}
-        showSkeleton={showSkeleton} onToggleSkeleton={() => setSkeleton(!showSkeleton)}
-        onSeek={time => { setPlaying(false); seek(time) }}
-        onReplay={() => {
-          seek(activeShot.startTime)
-          setReplay(activeShot)
-          setRate(.25)
-          setPlaying(true)
-        }}/>
-      <div className="grid grid-cols-2 gap-2 sm:gap-3">
-        <CourtMinimap shots={shots} activeShot={activeShot} onSelectShot={selectShot}/>
-        <MetricsCard shot={activeShot}/>
-      </div>
-      <CoachingCard shot={activeShot}/>
-    </div>
-    {screen === 'summary' && <FullAnalysisModal session={session} onClose={close} onExport={onExport}/>}
-    {screen === 'upload' && <UploadAnalyzerModal onClose={close} onLoadDemo={() => load(createDemoSession())}
-      onAnalyzeVideo={analyzeUploadedVideo} onSessionComplete={load}/>}
-  </main>
-}
-
-const bones = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],
-  [23,24],[23,25],[25,27],[27,31],[24,26],[26,28],[28,32]]
-
-function visible(p?: PoseLandmark): p is PoseLandmark {
-  return !!p && (p.visibility ?? 1) >= .45
-}
-
-function drawOverlay(canvas: HTMLCanvasElement, pose: PoseLandmark[], wrists: Point2D[],
-  balls: Point2D[], ball: Point2D | null) {
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
-  const { width, height, dataset } = canvas
-  ctx.clearRect(0, 0, width, height)
-  ctx.save()
-  const unit = Math.max(1, Math.min(width, height) / 360)
-  ctx.lineCap = ctx.lineJoin = 'round'
-  function stroke(points: Point2D[], color: string, size: number) {
-    if (!ctx || points.length < 2) return
-    ctx.beginPath()
-    for (const p of points) ctx.lineTo(p.x * width, p.y * height)
-    ctx.strokeStyle = color
-    ctx.lineWidth = size * unit
-    ctx.stroke()
-  }
-  function circle(p: Point2D, color: string, radius: number) {
-    if (!ctx) return
-    ctx.beginPath()
-    ctx.arc(p.x * width, p.y * height, radius * unit, 0, 2 * Math.PI)
-    ctx.fillStyle = color
-    ctx.fill()
-  }
-  if (dataset.showSkeleton !== 'false') {
-    for (const [a,b] of bones) {
-      if (visible(pose[a]) && visible(pose[b])) {
-        stroke([pose[a], pose[b]], '#ffffffdc', 1.6)
-        circle(pose[a], '#42efff', 2.5)
-        circle(pose[b], '#42efff', 2.5)
+    let stopped = false,
+      raf = 0,
+      callback = 0,
+      previous = performance.now()
+    const fail = () => {
+      if (!stopped) {
+        setPlaying(false)
+        setWarning('播放未能启动，请再点一次播放。')
       }
     }
-    ctx.shadowBlur = 9 * unit
-    ctx.shadowColor = '#00efff'
-    stroke(wrists, '#00efff', 4)
-    stroke(wrists, '#c8ff00', 1.8)
-  }
-  if (dataset.showTrajectory !== 'false') {
-    ctx.shadowBlur = 8 * unit
-    ctx.shadowColor = '#edff35'
-    stroke(balls, '#edff35', 2)
-    if (ball) circle(ball, '#edff35', 5)
-  }
-  ctx.restore()
-}
-
-function createCapture() {
-  const pose = new RealtimePoseEngine()
-  const canvas = document.createElement('canvas')
-  canvas.width = 320
-  canvas.height = 180
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-  void pose.init()
-  let recorder: LiveSessionRecorder | undefined
-  let origin = 0, lastSample = -Infinity, lastTime = 0, fps = 0
-  let previous: ImageData | null = null
-  let stream: HTMLVideoElement['srcObject'] = null
-  let phase: SwingPhase = 'ready'
-  let count = 0, lastContact = -Infinity
-  const wrists: Point2D[] = [], balls: Point2D[] = []
-
-  function process(video: HTMLVideoElement, overlay: HTMLCanvasElement, now: number): LiveAnalysisState {
-    const dt = (now - lastTime) / 1000
-    if (stream !== video.srcObject || dt > .3) {
-      stream = video.srcObject
-      previous = null
-      wrists.length = balls.length = 0
-      phase = 'ready'
+    const play = () => {
+      if (v) void v.play().catch(fail)
     }
-    if (lastTime && dt > 0) fps = fps ? .9 * fps + .1 / dt : 1 / dt
-    lastTime = now
-    ctx.drawImage(video, 0, 0, 320, 180)
-    const image = ctx.getImageData(0, 0, 320, 180)
-    const lastBall = balls.at(-1)
-    const hit = detectBallInFrame(image, previous, lastBall ?? null)
-    const ball = hit && hit.confidence >= .32 ? hit.point : null
-    let liveSpeedKmh = 0
-    if (ball && lastBall && dt > 0) {
-      // Ground-plane displacement is only a proxy for airborne velocity.
-      const a = projectImageToCourt(lastBall, DEFAULT_COURT_CALIBRATION)
-      const b = projectImageToCourt(ball, DEFAULT_COURT_CALIBRATION)
-      const speed = 3.6 * Math.hypot(b.x - a.x, b.y - a.y) / dt
-      if (speed < 300) liveSpeedKmh = speed
-    }
-    if (ball) balls.push(ball)
-    else balls.length = 0
-    if (balls.length > 14) balls.shift()
-
-    const landmarks = pose.detectForVideo(video, now) ?? []
-    const wrist = landmarks[16], last = wrists.at(-1)
-    let vx = 0, speed = 0
-    if (visible(wrist)) {
-      if (last && dt > 0) {
-        vx = (wrist.x - last.x) / dt
-        speed = Math.hypot(vx, (wrist.y - last.y) / dt)
+    function render(t: number) {
+      if (stopped) return
+      if (loop && (t >= loop.endTime - 0.01 || v?.ended)) {
+        t = loop.startTime
+        if (v) {
+          v.currentTime = t
+          if (v.paused) play()
+        }
+      } else if (t >= duration || v?.ended) {
+        t = duration
+        setPlaying(false)
       }
-      wrists.push(wrist)
-      if (wrists.length > 20) wrists.shift()
-    } else wrists.length = 0
-    phase = classifySwingPhase(landmarks, speed, phase)
-    if (phase === 'contact' && now - lastContact >= 1400) {
-      count++
-      lastContact = now
+      clock.current = t
+      setTime(t)
     }
-
-    if (recorder && now - lastSample >= 1000 / 12 - 1) {
-      let motion = 0
-      if (previous) {
-        for (let i = 1; i < image.data.length; i += 16)
-          motion += Math.abs(image.data[i] - previous.data[i])
-      }
-      recorder.addFrame(Math.max(0, now - origin) / 1000, landmarks, ball, motion / (320 * 180 / 4))
-      lastSample = now
+    function tick(now: number) {
+      if (stopped) return
+      render(v ? v.currentTime : clock.current + ((now - previous) * rate) / 1000)
+      previous = now
+      raf = requestAnimationFrame(tick)
     }
-    previous = image
-    drawOverlay(overlay, landmarks, wrists, balls, ball)
-    const recentTip = pose.status === 'loading' ? '正在加载姿态模型…'
-      : pose.status === 'fallback' ? '姿态模型不可用，录制后将按画面运动估算。'
-      : !visible(wrist) ? '请让全身和持拍手入镜'
-      : phase === 'followThrough' ? '保持平衡，顺势随挥' : '保持机位稳定，让球场四角入镜'
-    return {
-      isRunning: true, isRecording: !!recorder, fps, currentPhase: phase,
-      currentShotType: classifyShotType(landmarks, vx), liveSpeedKmh, detectedShots: count,
-      poseDetected: landmarks.length > 0, ballDetected: !!ball, recentTip,
+    function presented(_: number, metadata: VideoFrameCallbackMetadata) {
+      if (!v || stopped) return
+      // A keyframe seek can present one frame just before the requested start.
+      if (!v.seeking) render(loop ? Math.max(loop.startTime, metadata.mediaTime) : metadata.mediaTime)
+      callback = v.requestVideoFrameCallback(presented)
     }
-  }
-
-  return {
-    process,
-    start() {
-      recorder = new LiveSessionRecorder()
-      origin = performance.now()
-      lastSample = lastContact = -Infinity
-      count = 0
-      phase = 'ready'
-    },
-    stop(url?: string) {
-      const recording = recorder
-      recorder = undefined
-      if (!recording || !Number.isFinite(lastSample)) {
-        recording?.dispose()
-        return null
-      }
-      return recording.stop(url)
-    },
-    dispose() {
-      recorder?.dispose()
-      recorder = undefined
-      pose.dispose()
-    },
-  }
-}
-
-function LiveCapture({ onBack, onComplete }: {
-  onBack: () => void
-  onComplete: (session: AnalysisSession) => void
-}) {
-  const capture = useRef<ReturnType<typeof createCapture> | null>(null)
-  useEffect(() => {
-    capture.current = createCapture()
+    const ended = () => render(duration)
+    v?.addEventListener('ended', ended)
+    play()
+    if (v && typeof v.requestVideoFrameCallback === 'function')
+      callback = v.requestVideoFrameCallback(presented)
+    else raf = requestAnimationFrame(tick)
     return () => {
-      capture.current?.dispose()
-      capture.current = null
+      stopped = true
+      cancelAnimationFrame(raf)
+      if (callback) v?.cancelVideoFrameCallback(callback)
+      v?.removeEventListener('ended', ended)
     }
-  }, [])
-  return <LiveCameraView onBack={onBack} onSessionComplete={onComplete}
-    onProcessFrame={(video, overlay, now) => capture.current!.process(video, overlay, now)}
-    onStartRecording={() => capture.current!.start()}
-    onStopRecording={url => capture.current?.stop(url) ?? null}/>
+  }, [playing, rate, duration, loop, videoUrl])
+  const toggle = () => {
+    setWarning('')
+    if (playing) {
+      pause()
+      return
+    }
+    if (time >= duration - 0.01) seek(0)
+    setPlaying(true)
+  }
+  function edit(events: Contact[], t: number) {
+    if (!scan) return
+    setUndo(session)
+    const next = revise(session, events, scan)
+    setResult({ ...result, session: next })
+    setScreen('review')
+    seek(t)
+  }
+  if (screen === 'live')
+    return (
+      <LiveCameraView
+        onBack={() => open('review')}
+        onImport={() => open('upload')}
+        onFinish={(blob, lefty) => {
+          setRecording({ blob, lefty })
+          setScreen('upload')
+        }}
+      />
+    )
+  const upload = screen === 'upload' && (
+    <UploadAnalyzerModal
+      onClose={() => open('review')}
+      onDone={load}
+      previous={result}
+      recording={recording?.blob}
+      lefty={recording?.lefty}
+      onDemo={() => load(demo())}
+    />
+  )
+  if (home)
+    return (
+      <>
+        <Home
+          onImport={() => open('upload')}
+          onCamera={() => open('live')}
+          resume={!!scan}
+          onReview={() => setHome(false)}
+        />
+        {upload}
+      </>
+    )
+  const d = session.diagnostics
+  return (
+    <main className="workspace">
+      <TopBar
+        session={session}
+        portable={!!initial}
+        onHome={() => {
+          pause()
+          resetLoop()
+          setHome(true)
+        }}
+        onLive={() => open('live')}
+        onUpload={() => open('upload')}
+        onReport={() => open('summary')}
+      />
+      {undo && (
+        <div className="row notice">
+          <span>复盘已更新</span>
+          <button
+            className="link"
+            onClick={() => {
+              setResult({ ...result, session: undo })
+              setUndo(undefined)
+            }}
+          >
+            <Undo2 />
+            撤销校正
+          </button>
+        </div>
+      )}
+      {warning && <p role="alert">{warning}</p>}
+      {d && !d.poseFrames && (
+        <p className="notice">
+          {d.model !== 'ready'
+            ? '动作模型不可用，请联网刷新并检查浏览器图形加速。'
+            : '没有连续识别到球员，请换用全身入镜的视频。'}
+          仍可手动标记击球。
+        </p>
+      )}
+      <div className="layout">
+        <div className="column">
+          <MainPlayer
+            key={session.id}
+            session={session}
+            shot={shot}
+            frame={frame}
+            videoRef={videoRef}
+            time={time}
+            playing={playing}
+            rate={rate}
+            onToggle={toggle}
+            onSelect={select}
+            onSeek={seek}
+            onEdit={() => open('edit')}
+            onFailure={pause}
+            onRate={(r) => {
+              setLoop(undefined)
+              setRate(r)
+            }}
+          />
+          {shot && <CoachingCard shot={shot} onReview={review} onPause={pause} />}
+          {session.sourceType === 'live' && (
+            <a className="link" download="训练回放" href={videoUrl}>
+              保存录制视频
+            </a>
+          )}
+        </div>
+        {shot ? (
+          <div className="column">
+            <KineticChainPanel
+              shot={shot}
+              frame={frame}
+              videoRef={videoRef}
+              time={time}
+              show={show}
+              looping={!!loop}
+              lefty={session.courtCalibration.handedness === 'left'}
+              onToggle={() => setShow(!show)}
+              onSeek={seek}
+              onReplay={() => {
+                if (loop) {
+                  pause()
+                  resetLoop()
+                  return
+                }
+                seek(shot.startTime)
+                setLoop(shot)
+                setRate(0.25)
+                setPlaying(true)
+              }}
+            />
+            <section className={'panel analysis' + (free ? ' free' : '')}>
+              {!free && <CourtMinimap shots={shots} active={shot} onSelect={select} onPause={pause} />}
+              <MetricsCard shot={shot} free={free} demo={session.sourceType === 'demo'} />
+            </section>
+          </div>
+        ) : (
+          <section className="panel empty">
+            <h2>未确认击球</h2>
+            <p>可以拖动原片，停在触球瞬间补一拍。没有证据的片段不会生成球速或落点。</p>
+            <button className="button primary" onClick={() => open('edit')}>
+              手动标记
+            </button>
+          </section>
+        )}
+      </div>
+      <footer>
+        <span>Rallyscope 3.0 · 本机分析</span>
+        {!initial && <MobileShareBanner />}
+      </footer>
+      {screen === 'summary' && (
+        <FullAnalysisModal
+          session={session}
+          scan={scan}
+          onClose={() => open('review')}
+          onSelect={(s) => {
+            select(s)
+            window.scrollTo(0, 0)
+          }}
+        />
+      )}
+      {upload}
+      {screen === 'edit' && (
+        <Correction
+          session={session}
+          shot={shot}
+          time={time}
+          onChange={edit}
+          onClose={() => open('review')}
+        />
+      )}
+    </main>
+  )
 }

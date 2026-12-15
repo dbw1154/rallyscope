@@ -1,57 +1,167 @@
 import { Copy, Download } from 'lucide-react'
-import { useState } from 'react'
-import type { AnalysisSession } from '../types/analysis'
-import { accent, numberOf, pill, primary } from './TopBar'
+import { useEffect, useRef, useState } from 'react'
+import type { Scan } from '../engine/scan'
+import { saveReview } from '../portable'
+import type { AnalysisSession, ShotRecord } from '../types/analysis'
+import { clock, hand, numberOf } from './TopBar'
 import { Sheet } from './CoachingCard'
-import { MetricGrid } from './MetricsCard'
+import { MetricGrid, fmt } from './MetricsCard'
 
-export interface FullAnalysisModalProps {
-  open?:boolean
-  session:AnalysisSession
-  onClose:()=>void
-  onExport:()=>void
-}
-export function FullAnalysisModal({open=true,session,onClose,onExport}:FullAnalysisModalProps){
-  const [status,setStatus]=useState('')
-  if(!open)return null
-  const {summary:s,shots}=session
-  const share=s.forehandCount/Math.max(1,s.forehandCount+s.backhandCount)
-  const metrics:[string,string,string][]=[
-    ['平均出球速度',s.avgExitSpeedKmh.toFixed(1),'km/h'],['最快球速',String(s.maxExitSpeedKmh),'km/h'],
-    ['平均过网余量',s.avgNetClearanceCm.toFixed(1),'cm'],['平均距底线',s.avgDepthFromBaselineM.toFixed(1),'m'],
-  ]
-  const distribution='正手 '+s.forehandCount+' 拍 · 反手 '+s.backhandCount+' 拍'
-  const summary=[session.title+' · '+s.overallScore+'/100',distribution,...metrics.map(m=>m.join(' ')),
-    '亮点',...s.highlights,'改进建议',...s.improvements].join('\n')
-  async function copy(){
-    try{await navigator.clipboard.writeText(summary);setStatus('已复制摘要')}
-    catch{setStatus('请长按下方摘要复制')}
+export function FullAnalysisModal({
+  session,
+  onClose,
+  onSelect,
+  scan,
+}: {
+  scan?: Scan
+  session: AnalysisSession
+  onClose: () => void
+  onSelect: (s: ShotRecord) => void
+}) {
+  const [message, setMessage] = useState('')
+  const [progress, setProgress] = useState<number>()
+  const save = useRef<AbortController | null>(null)
+  useEffect(() => () => save.current?.abort(), [])
+  async function exportFile() {
+    if (!scan || progress !== undefined) return
+    const controller = (save.current = new AbortController())
+    setProgress(0)
+    setMessage('')
+    try {
+      await saveReview(session, scan, controller.signal, setProgress)
+      setMessage('已生成离线复盘，请在浏览器下载列表中查看。')
+    } catch (e) {
+      if (!controller.signal.aborted)
+        setMessage(
+          e instanceof Error && /[\u4e00-\u9fa5]/.test(e.message)
+            ? e.message
+            : '无法保存复盘，请检查可用空间或缩短视频。',
+        )
+    } finally {
+      setProgress(undefined)
+    }
   }
-  return <Sheet title="完整分析" maxHeight="max-h-[88dvh]" onClose={onClose}>
-    <div className="flex items-center justify-between gap-3"><strong>{session.title}</strong>
-      <span className="rounded-xl bg-forehand/10 px-3 py-2 text-forehand"><b className="text-3xl">{s.overallScore}</b>/100</span></div>
-    <MetricGrid items={metrics}/>
-    <div>
-      <div className="mb-2 flex justify-between text-xs font-semibold"><span className="text-forehand">正手 {s.forehandCount} 拍</span><span className="text-backhand">反手 {s.backhandCount} 拍</span></div>
-      <div className="h-2 overflow-hidden rounded-full bg-backhand"><div className="h-full bg-forehand" style={{width:share*100+'%'}}/></div>
-    </div>
-    <h3 className="font-bold">逐拍出球速度 <small className="font-normal text-slate-400">km/h</small></h3>
-    <div className="flex items-end gap-1 overflow-x-auto border-b border-border pb-1">
-      {shots.map(shot=><div key={shot.id} className="min-w-6 flex-1 text-center text-[11px]">
-        {shot.metrics.exitSpeedKmh}
-        <div className="mx-auto my-1 max-w-6 rounded-t-sm" style={{background:accent(shot.type),height:86*shot.metrics.exitSpeedKmh/Math.max(1,s.maxExitSpeedKmh)}}/>
-        <span className="text-slate-400">{numberOf(shot)}</span>
-      </div>)}
-    </div>
-    {[s.highlights,s.improvements].map((items,i)=><section key={i}>
-      <h3 className={'mb-1 font-bold '+(i?'text-backhand':'text-forehand')}>{i?'改进建议':'亮点'}</h3>
-      <ul className="list-disc pl-5 text-slate-300">{items.map((item,j)=><li key={j}>{item}</li>)}</ul>
-    </section>)}
-    <div className="flex gap-2">
-      <button className={primary+' flex-1'} onClick={onExport}><Download size={16}/>导出 JSON</button>
-      <button className={pill+' flex-1'} onClick={copy}><Copy size={16}/>复制摘要</button>
-    </div>
-    <p role="status">{status}</p>
-    {status.startsWith('请')&&<textarea className="w-full" readOnly value={summary} onFocus={e=>e.target.select()}/>}
-  </Sheet>
+  const { summary: s, shots, diagnostics: d } = session
+  const count = shots.filter((v) => Number.isFinite(v.metrics.exitSpeedKmh)).length
+  const landed = shots.filter((v) => Number.isFinite(v.landingCourt.x)).length
+  const distribution =
+    '正手 ' +
+    s.forehandCount +
+    ' 拍 · 反手 ' +
+    s.backhandCount +
+    ' 拍 · 待确认 ' +
+    (shots.length - s.forehandCount - s.backhandCount) +
+    ' 拍'
+  const summary = [
+    session.title + ' · ' + shots.length + ' 拍',
+    distribution,
+    ...s.highlights,
+    ...s.improvements,
+  ].join('\n')
+  function download() {
+    const link = document.createElement('a')
+    const data = JSON.stringify({
+      ...session,
+      videoUrl: undefined,
+      summary: {
+        ...s,
+        overallScore: session.sourceType === 'demo' ? s.overallScore : null,
+        avgExitSpeedKmh: count ? s.avgExitSpeedKmh : null,
+        maxExitSpeedKmh: count ? s.maxExitSpeedKmh : null,
+        avgDepthFromBaselineM: landed ? s.avgDepthFromBaselineM : null,
+        avgNetClearanceCm: count ? s.avgNetClearanceCm : null,
+      },
+    })
+    link.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
+    link.download = 'Rallyscope-' + session.id + '.json'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 15000)
+  }
+  return (
+    <Sheet title="整场报告" onClose={onClose}>
+      <h3>
+        {session.title} · {shots.length} 拍
+      </h3>
+      <p>{distribution}</p>
+      <MetricGrid
+        items={[
+          ['平均出球速度', count ? fmt(s.avgExitSpeedKmh, 1) : '—', 'km/h'],
+          ['最快出球', count ? fmt(s.maxExitSpeedKmh) : '—', 'km/h'],
+          ['有球路', shots.filter((a) => a.trajectory.length > 1).length, '拍'],
+          ['有落点', landed, '拍'],
+        ]}
+      />
+      <p>
+        {count ? '速度仅统计 ' + count + ' 拍，含模型估算。' : '当前没有可估算速度的完整球路。'}
+        {shots.some((a) => a.landingSource === 'projected') ? '落点包含推算值。' : ''}
+      </p>
+      {s.improvements.length > 0 && (
+        <div className="inset">
+          <h3>下一组优先练</h3>
+          {s.improvements.map((v) => (
+            <p key={v}>{v}</p>
+          ))}
+        </div>
+      )}
+      {d && (
+        <details>
+          <summary>识别详情</summary>
+          <p>
+            {session.width} × {session.height} · {d.decoder} · {(d.elapsedMs / 1000).toFixed(1)} 秒
+          </p>
+          <p>
+            分析 {d.frames} 帧，人体识别 {d.poseFrames} / {d.poseAttempts} 次。
+            {d.audio ? '已结合音轨辅助切拍。' : '未使用音轨。'}
+          </p>
+        </details>
+      )}
+      {import.meta.env.PROD && scan && (
+        <div>
+          <button className="button primary wide" disabled={progress !== undefined} onClick={exportFile}>
+            <Download />
+            {progress === undefined ? '保存离线复盘' : '正在打包 ' + progress + '%'}
+          </button>
+          <p>文件含视频和当前校正记录。用电脑浏览器打开即可回看，无需重新分析。请妥善保管。</p>
+        </div>
+      )}
+      {message && <p role="status">{message}</p>}
+      <div className="shot-list">
+        {shots.map((a) => (
+          <button className="row" key={a.id} onClick={() => onSelect(a)}>
+            <span>
+              {numberOf(a)} {hand(a)} · {clock(a.contactTime)}
+            </span>
+            <span>
+              {Number.isFinite(a.metrics.exitSpeedKmh)
+                ? '约 ' + a.metrics.exitSpeedKmh + ' km/h'
+                : a.confidence === 'check'
+                  ? '待确认'
+                  : '回看'}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="actions">
+        <button className="button" onClick={download}>
+          <Download />
+          导出 JSON
+        </button>
+        <button
+          className="button"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(summary)
+              setMessage('已复制摘要')
+            } catch {
+              setMessage('长按复制下方文字')
+            }
+          }}
+        >
+          <Copy />
+          复制摘要
+        </button>
+      </div>
+      {message.startsWith('长按') && <textarea readOnly value={summary} />}
+    </Sheet>
+  )
 }

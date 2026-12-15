@@ -1,107 +1,489 @@
+import { checkAbort } from '../engine/abort'
 import { useEffect, useRef, useState } from 'react'
-import { Film, Upload } from 'lucide-react'
+import { FileVideo, Film, FolderOpen, ShieldCheck } from 'lucide-react'
+import { analyzeFile, type Scan } from '../engine/videoPipeline'
+import { autoCourt } from '../engine/autoCourt'
+import { DEFAULT_COURT_CALIBRATION, projectCourtToImage } from '../engine/homography'
 import type { AnalysisSession, CourtCalibration } from '../types/analysis'
 import { Sheet } from './CoachingCard'
-import { pill, primary } from './TopBar'
+import { clock } from './TopBar'
 
-const initial:CourtCalibration={corners:[{x:.32,y:.27},{x:.68,y:.27},{x:.94,y:.93},{x:.06,y:.93}]}
-const clamp=(n:number)=>Math.min(1,Math.max(0,n))
-export interface UploadAnalyzerModalProps {
-  open?:boolean
-  onClose:()=>void
-  onLoadDemo:()=>void
-  onSessionComplete:(session:AnalysisSession)=>void
-  onAnalyzeVideo:(videoEl:HTMLVideoElement,calibration:CourtCalibration,onProgress:(progress:number,stageLabel:string)=>void)=>Promise<AnalysisSession>
+type Media = {
+  file: Blob
+  url: string
+  width: number
+  height: number
+  duration: number
+  convert: boolean
+  image: ImageData
 }
+export type Completed = { session: AnalysisSession; scan?: Scan; key?: string }
 
-export function UploadAnalyzerModal(props:UploadAnalyzerModalProps){
-  return props.open===false?null:<UploadForm {...props}/>
-}
-function UploadForm({onClose,onLoadDemo,onSessionComplete,onAnalyzeVideo}:UploadAnalyzerModalProps){
-  const video=useRef<HTMLVideoElement>(null)
-  const file=useRef<HTMLInputElement>(null)
-  const [url,setUrl]=useState('')
-  const owned=useRef('')
-  const [ready,setReady]=useState(false)
-  const [cal,setCal]=useState(initial)
-  const [busy,setBusy]=useState(false)
-  const [progress,setProgress]=useState(0)
-  const [stage,setStage]=useState('')
-  const [error,setError]=useState('')
-  useEffect(()=>()=>{if(owned.current)URL.revokeObjectURL(owned.current)},[])
-  const valid=cal.corners.every((a,i,q)=>{
-    const b=q[(i+1)%4],c=q[(i+2)%4]
-    return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)>.002
-  })
-  function move(i:number,x:number,y:number){
-    setCal(prev=>{
-      const corners:CourtCalibration['corners']=[...prev.corners]
-      corners[i]={x:clamp(x),y:clamp(y)}
-      return {corners}
+async function identify(
+  file: Blob,
+  url: string,
+  el: HTMLVideoElement,
+  signal: AbortSignal,
+  force: boolean,
+): Promise<Media> {
+  if (!file.size) throw Error('文件是空的，请先下载完整视频。')
+  if (!force) {
+    const ready = await new Promise<boolean>((resolve) => {
+      function finish(ok: boolean) {
+        clearTimeout(timer)
+        el.onloadeddata = el.oncanplay = el.onerror = null
+        signal.removeEventListener('abort', fail)
+        resolve(ok)
+      }
+      const fail = () => finish(false)
+      const timer = setTimeout(fail, 7000)
+      el.onloadeddata = el.oncanplay = () =>
+        finish(el.videoWidth > 0 && el.videoHeight > 0 && Number.isFinite(el.duration) && el.duration > 0)
+      el.onerror = fail
+      signal.addEventListener('abort', fail, { once: true })
+      el.src = url
+      el.load()
     })
+    checkAbort(signal)
+    if (ready) {
+      const width = el.videoWidth,
+        height = el.videoHeight
+      const canvas = document.createElement('canvas')
+      const scale = Math.min(1, 864 / Math.max(width, height))
+      canvas.width = Math.round(width * scale)
+      canvas.height = Math.round(height * scale)
+      const ctx = canvas.getContext('2d')!
+      ctx.drawImage(el, 0, 0, canvas.width, canvas.height)
+      return {
+        file,
+        url,
+        width,
+        height,
+        duration: el.duration,
+        image: ctx.getImageData(0, 0, canvas.width, canvas.height),
+        convert: false,
+      }
+    }
   }
-  async function analyze(){
-    const el=video.current
-    if(!el || busy || !valid || !ready)return
-    setBusy(true);setError('');setProgress(0);setStage('读取视频')
-    try{
-      const result=await onAnalyzeVideo(el,cal,(n,label)=>{
-        setProgress(Math.round(clamp(n>1?n/100:n)*100))
-        setStage(label)
-      })
-      if(!video.current)return
-      // The review owner releases this blob when replacing the completed session.
-      const videoUrl=result.videoUrl||url
-      if(videoUrl===owned.current)owned.current=''
-      onSessionComplete({...result,videoUrl})
-      onClose()
-    }catch(e){setError(e instanceof Error?e.message:'分析失败，请更换视频后重试')}
-    finally{setBusy(false)}
+  checkAbort(signal)
+  const { previewMedia } = await import('../engine/decode')
+  const preview = await previewMedia(file)
+  return { ...preview, file, url, convert: true }
+}
+
+const clamp = (n: number) => Math.min(1, Math.max(0, n))
+function Calibration({
+  media,
+  cal,
+  setCal,
+  disabled,
+}: {
+  media: Media
+  cal: CourtCalibration
+  setCal: (c: CourtCalibration) => void
+  disabled: boolean
+}) {
+  const ref = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    ref.current?.getContext('2d')?.putImageData(media.image, 0, 0)
+  }, [media])
+  function move(i: number, x: number, y: number) {
+    const corners: CourtCalibration['corners'] = [...cal.corners]
+    corners[i] = { x: clamp(x), y: clamp(y) }
+    setCal({ ...cal, corners, auto: false })
   }
-  return <Sheet title="上传视频" onClose={()=>{if(!busy)onClose()}}>
-    <input ref={file} className="hidden" type="file" accept="video/*" onChange={e=>{
-      const f=e.target.files?.[0]
-      if(!f)return
-      if(owned.current)URL.revokeObjectURL(owned.current)
-      owned.current=URL.createObjectURL(f)
-      setUrl(owned.current);setReady(false);setError('');setCal(initial)
-      e.target.value=''
-    }}/>
-    <div className="flex gap-2">
-      <button disabled={busy} className={pill+' flex-1'} onClick={()=>file.current?.click()}><Upload size={16}/>选择本地视频</button>
-      <button disabled={busy} className={pill+' flex-1'} onClick={()=>{onLoadDemo();onClose()}}><Film size={16}/>载入内置演示</button>
+  let grid = ''
+  try {
+    const p = (x: number, y: number) => {
+      const q = projectCourtToImage({ x, y }, cal)
+      return [100 * q.x, 100 * q.y].join(',')
+    }
+    grid =
+      'M' +
+      p(0, 5.485) +
+      'L' +
+      p(8.23, 5.485) +
+      'M' +
+      p(0, 18.285) +
+      'L' +
+      p(8.23, 18.285) +
+      'M' +
+      p(4.115, 5.485) +
+      'L' +
+      p(4.115, 18.285)
+  } catch {
+    /* Corners can coincide while dragging. */
+  }
+  return (
+    <div className="fit-wrap">
+      <canvas aria-label="视频首帧" ref={ref} width={media.image.width} height={media.image.height} />
+      {cal.mode !== 'free' && (
+        <>
+          <svg className="quad" viewBox="0 0 100 100" preserveAspectRatio="none">
+            <polygon
+              points={cal.corners.map((c) => [c.x * 100, c.y * 100].join(',')).join(' ')}
+              vectorEffect="non-scaling-stroke"
+            />
+            <path d={grid} fill="none" vectorEffect="non-scaling-stroke" />
+          </svg>
+          {cal.corners.map(({ x, y }, i) => (
+            <button
+              key={i}
+              disabled={disabled}
+              className="corner"
+              aria-label={['远端左角', '远端右角', '近端右角', '近端左角'][i]}
+              style={{ left: x * 100 + '%', top: y * 100 + '%' }}
+              onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+              onPointerMove={(e) => {
+                if (disabled || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+                const r = e.currentTarget.parentElement!.getBoundingClientRect()
+                move(i, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height)
+              }}
+              onKeyDown={(e) => {
+                if (!e.key.startsWith('Arrow')) return
+                e.preventDefault()
+                move(
+                  i,
+                  x + (e.key === 'ArrowLeft' ? -0.004 : e.key === 'ArrowRight' ? 0.004 : 0),
+                  y + (e.key === 'ArrowUp' ? -0.004 : e.key === 'ArrowDown' ? 0.004 : 0),
+                )
+              }}
+            >
+              <i>{i + 1}</i>
+            </button>
+          ))}
+        </>
+      )}
     </div>
-    {url&&<>
-      <p className="text-xs text-slate-300">拖动四角，对齐单打边线和两侧底线的交点。上方为远端。</p>
-      <div className="relative mx-auto w-fit max-w-full">
-        <video key={url} ref={video} className="block max-h-[45dvh] max-w-full rounded-xl" src={url} preload="auto" muted playsInline
-          onLoadedData={()=>setReady(true)} onError={()=>{setReady(false);setError('无法读取视频，请尝试 H.264 MP4 文件')}}/>
-        <svg className="pointer-events-none absolute inset-0 size-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-          <polygon points={cal.corners.map(c=>[c.x*100,c.y*100].join(',')).join(' ')}
-            stroke={valid?'#C8FF00':'#fb7185'} fill="#C8FF001A" strokeWidth={2} vectorEffect="non-scaling-stroke"/>
-        </svg>
-        {cal.corners.map(({x,y},i)=><button key={i} disabled={busy} aria-label={['远端左角','远端右角','近端右角','近端左角'][i]}
-          className="absolute grid size-10 -translate-x-1/2 -translate-y-1/2 touch-none place-items-center select-none"
-          style={{left:x*100+'%',top:y*100+'%'}}
-          onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
-          onPointerMove={e=>{
-            if(busy||!e.currentTarget.hasPointerCapture(e.pointerId))return
-            const r=e.currentTarget.parentElement!.getBoundingClientRect()
-            move(i,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height)
-          }}
-          onKeyDown={e=>{
-            if(!e.key.startsWith('Arrow'))return
-            e.preventDefault()
-            move(i,x+(e.key==='ArrowLeft'?-.01:e.key==='ArrowRight'?.01:0),y+(e.key==='ArrowUp'?-.01:e.key==='ArrowDown'?.01:0))
-          }}>
-          <span className="size-5 rounded-full border-2 border-white bg-forehand shadow-lg"/>
-        </button>)}
-      </div>
-      <button className={pill} disabled={busy} onClick={()=>setCal(initial)}>重置默认底线视角</button>
-      {!valid&&<p role="alert">请检查四角顺序，避免边线交叉或重叠。</p>}
-      {busy&&<div role="status">{stage} · {progress}%<progress className="block w-full accent-forehand" max={100} value={progress}/></div>}
-      <button disabled={busy||!ready||!valid} className={primary+' w-full'} onClick={analyze}>{busy?'分析中…':'开始 AI 分析'}</button>
-    </>}
-    {error&&<p role="alert" className="text-rose-300">{error}</p>}
-  </Sheet>
+  )
+}
+
+function valid(c: CourtCalibration) {
+  return (
+    c.mode === 'free' ||
+    c.corners.every((a, i, q) => {
+      const b = q[(i + 1) % 4],
+        d = q[(i + 2) % 4]
+      return (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) > 0.002
+    })
+  )
+}
+
+async function keyFor(file: Blob, cal: CourtCalibration) {
+  if (!crypto.subtle || file.size > 100 * 1024 * 1024) return
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+  return Array.from(new Uint8Array(digest)).join('-') + JSON.stringify(cal)
+}
+
+export function UploadAnalyzerModal({
+  onClose,
+  onDemo,
+  onDone,
+  recording,
+  previous,
+  lefty,
+}: {
+  lefty?: boolean
+  onClose: () => void
+  onDemo: () => void
+  onDone: (r: Completed) => void
+  recording?: Blob
+  previous: Completed
+}) {
+  const video = useRef<HTMLVideoElement>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const videoTypes = 'video/*,.mp4,.mov,.m4v,.webm,.mkv,.3gp'
+  function choose(all = false) {
+    if (!input.current) return
+    input.current.accept = all ? '' : videoTypes
+    input.current.click()
+  }
+  const controller = useRef<AbortController | null>(null)
+  const owned = useRef('')
+  const [media, setMedia] = useState<Media>()
+  const [cal, setCal] = useState<CourtCalibration>(DEFAULT_COURT_CALIBRATION)
+  const [busy, setBusy] = useState(false)
+  const [stage, setStage] = useState('')
+  const [progress, setProgress] = useState(0)
+  const [error, setError] = useState('')
+  const [key, setKey] = useState<string>()
+  const [force, setForce] = useState(false)
+  function reset() {
+    controller.current?.abort()
+    if (owned.current) URL.revokeObjectURL(owned.current)
+    owned.current = ''
+  }
+  useEffect(() => {
+    if (recording) void pick(recording)
+    return reset
+  }, [recording])
+  useEffect(() => {
+    setKey(undefined)
+    if (!media || !previous.key) return
+    let stale = false
+    void keyFor(media.file, cal)
+      .then((k) => {
+        if (!stale) setKey(k)
+      })
+      .catch(() => {})
+    return () => {
+      stale = true
+    }
+  }, [media, cal, previous.key])
+  async function pick(f: Blob, compatible = false) {
+    reset()
+    const abort = new AbortController()
+    controller.current = abort
+    setMedia(undefined)
+    setError('')
+    setStage('正在检查画面和编码…')
+    setProgress(0)
+    setForce(compatible)
+    setKey(undefined)
+    try {
+      const url = (owned.current = URL.createObjectURL(f))
+      const v = video.current!
+      const next = await identify(f, url, v, abort.signal, compatible)
+      checkAbort(abort.signal)
+      const court = autoCourt(next.image)
+      setCal({
+        ...(court ?? DEFAULT_COURT_CALIBRATION),
+        mode: court ? 'baseline' : 'free',
+        handedness: lefty && f === recording ? 'left' : 'right',
+      })
+      setMedia(next)
+      setStage('')
+    } catch (e) {
+      if (!abort.signal.aborted) {
+        setStage('')
+        setError(
+          !f.size
+            ? '文件是空的，请先下载完整视频。'
+            : '未能读取画面。请先将原片下载到本机，换系统浏览器重试，或导出为 H.264 MP4。',
+        )
+      }
+    }
+  }
+  function cancel() {
+    controller.current?.abort()
+    setBusy(false)
+    setStage('')
+    setProgress(0)
+  }
+  const cached = !force && !!key && key === previous.key && !!previous.scan
+  async function start() {
+    if (!media || !valid(cal) || busy) return
+    const abort = new AbortController()
+    controller.current = abort
+    setBusy(true)
+    setError('')
+    setProgress(0)
+    let lock: WakeLockSentinel | undefined,
+      complete = false
+    void navigator.wakeLock
+      ?.request('screen')
+      .then((l) => {
+        if (abort.signal.aborted || complete) void l.release().catch(() => {})
+        else lock = l
+      })
+      .catch(() => {})
+    try {
+      if (cached) {
+        onDone(previous)
+        return
+      }
+      const hash = keyFor(media.file, cal).catch(() => undefined)
+      const { scan, session } = await analyzeFile(
+        media.file,
+        video.current!,
+        cal,
+        media.convert,
+        (n, label) => {
+          if (!abort.signal.aborted) {
+            setStage(label)
+            setProgress(Math.round(clamp(n) * 100))
+          }
+        },
+        abort.signal,
+        media.file === recording ? 'live' : 'upload',
+      )
+      const id = await hash
+      checkAbort(abort.signal)
+      if (scan.playable) {
+        URL.revokeObjectURL(owned.current)
+        owned.current = URL.createObjectURL(scan.playable)
+        scan.playable = undefined
+      }
+      session.videoUrl = owned.current
+      owned.current = ''
+      onDone({ session, scan, key: id })
+    } catch (e) {
+      if (abort.signal.aborted) return
+      setError(
+        e instanceof Error && /[\u4e00-\u9fa5]/.test(e.message)
+          ? e.message
+          : '当前设备解码失败，请重试或改用 H.264 MP4。',
+      )
+      setBusy(false)
+      setStage('')
+    } finally {
+      complete = true
+      void lock?.release().catch(() => {})
+    }
+  }
+  const change = (mode: CourtCalibration['mode']) => setCal({ ...cal, mode })
+  return (
+    <Sheet
+      title={recording ? '录制复盘' : '导入视频'}
+      onClose={() => {
+        if (busy) cancel()
+        else onClose()
+      }}
+    >
+      <video ref={video} playsInline muted preload="auto" className="decoder" />
+      <input
+        ref={input}
+        className="decoder"
+        id="practice-video"
+        aria-hidden="true"
+        tabIndex={-1}
+        disabled={busy}
+        type="file"
+        accept={videoTypes}
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0]
+          e.currentTarget.value = ''
+          if (file) void pick(file)
+        }}
+      />
+      {!media && !stage && (
+        <>
+          <label
+            className="picker"
+            role="button"
+            tabIndex={0}
+            htmlFor="practice-video"
+            onClick={() => {
+              if (input.current) input.current.accept = videoTypes
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                choose()
+              }
+            }}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault()
+              if (e.dataTransfer.files[0]) void pick(e.dataTransfer.files[0])
+            }}
+          >
+            <FileVideo />
+            <strong>选择本地视频</strong>
+            <span>选择相册视频，或拖入文件</span>
+          </label>
+          <button className="link" onClick={() => choose(true)}>
+            <FolderOpen />
+            找不到视频？从文件中选择
+          </button>
+          <p className="privacy">
+            <ShieldCheck />
+            视频只在当前设备处理。
+          </p>
+          <div className="inset">
+            <h3>怎么拍更准</h3>
+            <p>看球路和落点，固定在底线后方，拍全两条单打边线和前后底线。</p>
+            <p>看挥拍动作，侧面、斜后方和竖屏都可以。让近处球员全身和球拍入镜。</p>
+          </div>
+          <button className="button wide" onClick={onDemo}>
+            <Film />
+            查看十拍演示
+          </button>
+        </>
+      )}
+      {media && (
+        <>
+          <div className="row">
+            <span>
+              {media.width} × {media.height} · {clock(media.duration)}
+            </span>
+            <button className="link" disabled={busy} onClick={() => choose()}>
+              <FolderOpen />
+              重新选择
+            </button>
+          </div>
+          <Calibration media={media} cal={cal} setCal={setCal} disabled={busy} />
+          {!busy && (
+            <>
+              <div className="segments">
+                <button aria-pressed={cal.mode === 'baseline'} onClick={() => change('baseline')}>
+                  固定全场
+                </button>
+                <button aria-pressed={cal.mode === 'free'} onClick={() => change('free')}>
+                  自由机位
+                </button>
+              </div>
+              <p>
+                {cal.mode === 'free'
+                  ? '适合竖屏、侧拍和移动镜头。分析挥拍和可见球路，跳过场地距离与球速。'
+                  : (cal.auto ? '已初步识别场线。' : '') +
+                    '拖动四角对齐单打边线与底线，1、2 在对面，3、4 在近侧。'}
+              </p>
+              <div className="row">
+                <span>持拍手</span>
+                <div className="segments small">
+                  {(['right', 'left'] as const).map((h) => (
+                    <button
+                      key={h}
+                      aria-pressed={cal.handedness === h}
+                      onClick={() => setCal({ ...cal, handedness: h })}
+                    >
+                      {h === 'right' ? '右手' : '左手'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {!valid(cal) && <p role="alert">请调整四角，边线不能交叉或重叠。</p>}
+              {media.convert ? (
+                <p>本机将同时生成兼容回放，原片不变。</p>
+              ) : (
+                <details>
+                  <summary>画面黑屏或无法播放？</summary>
+                  <button className="link" onClick={() => pick(media.file, !force)}>
+                    改用兼容解码
+                  </button>
+                </details>
+              )}
+              <button className="button primary wide" disabled={!valid(cal)} onClick={start}>
+                {cached ? '打开已有复盘' : '开始分析'}
+              </button>
+            </>
+          )}
+        </>
+      )}
+      {stage && (
+        <div className="progress" role="status">
+          <div className="row">
+            <span>{stage}</span>
+            {busy && <b>{progress}%</b>}
+          </div>
+          <progress value={busy ? progress : undefined} max={100} />
+          <p>请保持页面在前台。首次使用需加载动作模型。</p>
+          <button className="button wide" onClick={cancel}>
+            {busy ? '取消分析' : '取消读取'}
+          </button>
+        </div>
+      )}
+      {recording && (!media || media.file === recording) && (
+        <a
+          href={owned.current}
+          download={'训练录制.' + (recording.type.includes('mp4') ? 'mp4' : 'webm')}
+          className="link"
+        >
+          保存本次原始录制
+        </a>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </Sheet>
+  )
 }

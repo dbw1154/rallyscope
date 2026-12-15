@@ -1,30 +1,70 @@
-import basicSsl from '@vitejs/plugin-basic-ssl';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
-import { defineConfig } from 'vite';
+import basicSsl from '@vitejs/plugin-basic-ssl'
+import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+import { defineConfig } from 'vite'
 
-declare const process: { env: { VITE_HTTPS?: string; VITE_BASE_PATH?: string } };
+declare const process: { env: { VITE_HTTPS?: string; VITE_BASE_PATH?: string } }
 
 export default defineConfig(({ mode }) => ({
   base: process.env.VITE_BASE_PATH || '/',
+  worker: { format: 'es' },
   plugins: [
     react(),
+    {
+      // MediaPipe imports its ESM runtime dynamically. The development server
+      // otherwise rejects this public asset when Vite adds its ?import flag.
+      name: 'mediapipe-module',
+      configureServer(server) {
+        server.middlewares.use((req, _res, next) => {
+          const request = req as { url?: string }
+          if (request.url?.endsWith('/models/wasm/vision_wasm_module_internal.js?import')) {
+            request.url = request.url.split('?')[0]
+          }
+          next()
+        })
+      },
+    },
     tailwindcss(),
     {
       name: 'rallyscope-offline-assets',
       apply: 'build',
       enforce: 'post',
       generateBundle(_, bundle) {
+        // Produce a self-contained reader. Data is inserted on the device,
+        // never in a build, and the reader has no network access.
+        const entry = Object.values(bundle).find(
+          (c) => c.type === 'chunk' && c.isEntry && c.facadeModuleId?.endsWith('index.html'),
+        )
+        if (!entry || entry.type !== 'chunk' || entry.imports.length)
+          throw Error('Offline player must be a standalone module')
+        const css = Object.values(bundle)
+          .map((c) => (c.type === 'asset' && c.fileName.endsWith('.css') ? c.source : ''))
+          .join('')
+        const source = entry.code.replace(/<\/script/gi, '<\\/script')
+        const page =
+          '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+          '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' +
+          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; media-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:\">" +
+          '<title>Rallyscope · 离线复盘</title><style>' +
+          css +
+          '</style></head><body><div id="root">正在打开本机复盘…</div>' +
+          '<!--local-review-data--><script type="module">' +
+          source +
+          '</script></body></html>'
+        this.emitFile({ type: 'asset', fileName: 'assets/portable-v3.txt', source: page })
         // Include lazy chunks even if the user has never opened the camera.
-        const assets = Object.keys(bundle).filter(path => path.startsWith('assets/')).sort();
+        const assets = Object.keys(bundle)
+          .filter((path) => path.startsWith('assets/'))
+          .sort()
+        if (!assets.includes('assets/portable-v3.txt')) assets.push('assets/portable-v3.txt')
         this.emitFile({
           type: 'asset',
           fileName: 'offline-assets.js',
           source: `self.offlineAssets = ${JSON.stringify(assets)};`,
-        });
+        })
       },
     },
     ...(mode === 'https' || process.env.VITE_HTTPS === 'true' ? [basicSsl()] : []),
   ],
   server: { host: true, port: 5173 },
-}));
+}))

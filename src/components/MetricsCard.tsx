@@ -1,29 +1,85 @@
+import { memo } from 'react'
 import type { ShotRecord } from '../types/analysis'
-import { accent, card, hand, numberOf } from './TopBar'
+import { clock, hand, numberOf } from './TopBar'
 
-export function MetricGrid({items}: {items: [string,string | number,string][]}) {
-  return <dl className="grid grid-cols-2 gap-2 @max-[245px]:gap-1">
-    {items.map(([name,value,unit])=><div key={name} className="rounded-xl bg-[#1B1F27] p-2 @max-[245px]:px-1">
-      <dt className="text-[11px] text-slate-400 @max-[145px]:text-[10px]">{name}</dt>
-      <dd className="mt-1 flex flex-wrap items-baseline gap-x-1 text-[clamp(16px,5cqw,25px)] font-bold tracking-tight @max-[245px]:flex-col">
-        <span className={unit==='rpm'?'text-[clamp(10px,7.9cqw,20px)] leading-6 tracking-tighter':'break-all'}>{value}</span>
-        <small className="text-[10px] font-medium text-slate-400">{unit}</small>
-      </dd>
-    </div>)}
-  </dl>
+export function MetricGrid({ items }: { items: [string, string | number, string][] }) {
+  return (
+    <dl className="metrics">
+      {items.map(([label, value, unit]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>
+            {value}
+            <small>{value === '—' ? '' : unit}</small>
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
 }
-
-export function MetricsCard({shot}: {shot: ShotRecord}) {
+export const fmt = (v: number, d = 0) => (Number.isFinite(v) ? v.toFixed(d) : '—')
+export const MetricsCard = memo(function MetricsCard({
+  shot,
+  free,
+  demo,
+}: {
+  shot: ShotRecord
+  free: boolean
+  demo: boolean
+}) {
   const m = shot.metrics
-  const color = accent(shot.type)
-  return <section className={card+' @container'}>
-    <header className="mb-2 flex min-h-10 flex-wrap items-center justify-between gap-1">
-      <h2 className="font-bold" style={{color}}><span className="rounded-md px-1.5 py-1 text-bg" style={{background:color}}>{numberOf(shot)}</span> {hand(shot.type)}</h2>
-      <span className="rounded-md bg-white/5 px-1.5 py-1 text-[10px] text-slate-400">单视角估算</span>
-    </header>
-    <MetricGrid items={[
-      ['出球速度',m.exitSpeedKmh,'km/h'],['上旋估算',m.spinMinRpm+'-'+m.spinMaxRpm,'rpm'],
-      ['拱顶高度',m.apexHeightM.toFixed(1),'m'],['过网余量',m.netClearanceCm,'cm'],
-    ]}/>
-  </section>
-}
+  const measured = shot.trajectory.filter((p) => p.visible).length
+  const flight = shot.landingTime === undefined ? NaN : shot.landingTime - shot.contactTime
+  const physical = Number.isFinite(m.exitSpeedKmh)
+  const spin = Number.isFinite(m.spinMinRpm)
+  const source =
+    shot.landingSource === 'tracked'
+      ? '跟踪反弹'
+      : shot.landingSource === 'projected'
+        ? '球路推算'
+        : shot.landingSource === 'manual'
+          ? '手动落点'
+          : '未定落点'
+  return (
+    <div className="measures">
+      <div className="row">
+        <h2>单视角估算</h2>
+        <span className="subtle">
+          {numberOf(shot)} {hand(shot)}
+        </span>
+      </div>
+      {physical ? (
+        <MetricGrid
+          items={[
+            ['出球速度', fmt(m.exitSpeedKmh), 'km/h'],
+            ['最高点', fmt(m.apexHeightM, 1), '米'],
+            ['过网余量', fmt(m.netClearanceCm), 'cm'],
+            spin
+              ? ['上旋参考', m.spinMinRpm + '–' + m.spinMaxRpm, 'rpm']
+              : ['飞行时间', fmt(flight, 2), '秒'],
+          ]}
+        />
+      ) : (
+        <MetricGrid
+          items={[
+            ['触球时刻', clock(shot.contactTime), ''],
+            ['跟踪球点', measured, '个'],
+            ['手腕峰速', fmt(shot.wristSpeed ?? NaN, 1), '躯干长/秒'],
+            ['动作采样', shot.poseFrames.filter((p) => p.landmarks.length).length, '帧'],
+          ]}
+        />
+      )}
+      <p>
+        {demo
+          ? '演示数据，仅用于体验。'
+          : free
+            ? '跟拍或场线不全时仅分析动作与画面内球路。手腕速度按画面中的躯干长度换算。'
+            : physical
+              ? source +
+                ' · 速度和高度来自飞行模型。' +
+                (spin ? '上旋是模型参考，未测旋转。' : '当前画面无法可靠判断上旋。')
+              : source + ' · 需要清晰的脚下位置和第一次落地，才能估算速度与高度。'}
+      </p>
+    </div>
+  )
+})

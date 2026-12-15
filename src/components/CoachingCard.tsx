@@ -1,46 +1,111 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, X } from 'lucide-react'
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ChevronRight, Focus, Play, X } from 'lucide-react'
 import type { ShotRecord } from '../types/analysis'
-import { accent, card, hand, icon, numberOf, pill } from './TopBar'
+import { numberOf, hand, phases } from './TopBar'
 
-export function Sheet({title,children,onClose,maxHeight='max-h-[92dvh]'}: {
-  title:string; children:ReactNode; onClose:()=>void; maxHeight?:string
+export function Sheet({
+  title,
+  children,
+  onClose,
+}: {
+  title: string
+  children: ReactNode
+  onClose: () => void
 }) {
   const ref = useRef<HTMLDialogElement>(null)
-  useEffect(()=>{
+  useEffect(() => {
     const el = ref.current!
+    if (typeof el.showModal !== 'function') {
+      el.setAttribute('open', '')
+      el.classList.add('legacy-dialog')
+      return () => el.removeAttribute('open')
+    }
     el.showModal()
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
-      el.animate([{transform:'translateY(100%)'},{transform:'translateY(0)'}],{duration:240,easing:'ease-out'})
-    return ()=>el.close()
-  },[])
-  return <dialog ref={ref} aria-label={title} onCancel={e=>{e.preventDefault();onClose()}}
-    onClick={e=>{if(e.target===e.currentTarget) onClose()}}
-    className={maxHeight+' fixed inset-x-0 top-auto bottom-0 mx-auto w-full max-w-xl overscroll-contain rounded-t-3xl border border-border bg-card text-white tabular-nums backdrop:bg-black/70 backdrop:backdrop-blur-sm'}>
-    <div className="safe-area-bottom">
-      <header className="sticky top-0 z-20 flex items-center justify-between border-b border-border bg-card px-4 py-2">
-        <h2 className="font-bold">{title}</h2><button className={icon} aria-label="关闭" onClick={onClose}><X size={19}/></button>
-      </header>
-      <div className="@container space-y-4 p-4 text-sm leading-relaxed">{children}</div>
-    </div>
-  </dialog>
+    return () => el.close()
+  }, [])
+  return (
+    <dialog
+      className="sheet"
+      ref={ref}
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault()
+        onClose()
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div>
+        <header>
+          <h2>{title}</h2>
+          <button className="icon" aria-label="关闭" onClick={onClose}>
+            <X />
+          </button>
+        </header>
+        <div className="sheet-content">{children}</div>
+      </div>
+    </dialog>
+  )
 }
 
-export function CoachingCard({shot}: {shot: ShotRecord}) {
-  const [open,setOpen] = useState(false)
-  const c = shot.coaching
-  const color = accent(shot.type)
-  return <section className={card+' flex items-center justify-between gap-2'}>
-    <div className="border-l-2 pl-3" style={{borderColor:color}}>
-      <h2 className="font-bold">{c.headline}</h2>
-      <p className="mt-1 text-xs text-slate-400">{c.subtext}</p>
-    </div>
-    <button className={pill+' shrink-0'} style={{color}} onClick={()=>setOpen(true)}>详解<ChevronRight size={15}/></button>
-    {open && <Sheet title={numberOf(shot)+' '+hand(shot.type)+' · 动作详解'} onClose={()=>setOpen(false)}>
-      <div className="flex items-center justify-between gap-4"><strong>{c.headline}</strong>
-        <span style={{color}}><b className="text-3xl">{c.score}</b>/100</span></div>
-      <ul className="list-disc space-y-2 pl-5 text-slate-300">{c.detailPoints.map((s,i)=><li key={i}>{s}</li>)}</ul>
-      <div className="rounded-xl bg-[#1B1F27] p-4"><h3 className="mb-1 font-bold" style={{color}}>推荐训练</h3>{c.drillSuggestion}</div>
-    </Sheet>}
-  </section>
-}
+export const CoachingCard = memo(function CoachingCard({
+  shot,
+  onReview,
+  onPause,
+}: {
+  shot: ShotRecord
+  onReview: (t: number) => void
+  onPause: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const c = shot.coaching,
+    focus = c.focus ?? 'contact'
+  return (
+    <section className="panel coach">
+      <div className="row">
+        <h2>
+          <Focus />
+          本拍建议
+        </h2>
+        <button
+          className="link"
+          onClick={() => {
+            onPause()
+            setOpen(true)
+          }}
+        >
+          练习方法
+          <ChevronRight />
+        </button>
+      </div>
+      <strong>{c.headline}</strong>
+      <p>{c.subtext}</p>
+      <button className="link replay-cue" onClick={() => onReview(shot.phaseTimes[focus])}>
+        <Play />
+        回看{phases[focus]}
+      </button>
+      {open && (
+        <Sheet title={'第 ' + numberOf(shot) + ' 拍 · ' + hand(shot)} onClose={() => setOpen(false)}>
+          <h3>{c.headline}</h3>
+          {c.detailPoints.map((s, i) => (
+            <p key={i}>{s}</p>
+          ))}
+          <div className="inset">
+            <h3>下一组这样练</h3>
+            <p>{c.drillSuggestion}</p>
+          </div>
+          <button
+            className="button primary wide"
+            onClick={() => {
+              onReview(shot.phaseTimes[focus])
+              setOpen(false)
+            }}
+          >
+            回看{phases[focus]}动作
+          </button>
+        </Sheet>
+      )}
+    </section>
+  )
+})

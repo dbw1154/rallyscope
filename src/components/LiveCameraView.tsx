@@ -1,169 +1,383 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Bone, Route, SwitchCamera } from 'lucide-react'
-import type { AnalysisSession, LiveAnalysisState } from '../types/analysis'
-import { accent, hand, icon, phases, pill, primary } from './TopBar'
+import { ArrowLeft, Bone, Route, SwitchCamera, Video } from 'lucide-react'
+import { poseClient } from '../engine/poseClient'
+import { Scanner } from '../engine/scan'
+import { classifySwingPhase } from '../engine/poseAnalyzer'
+import { DEFAULT_COURT_CALIBRATION } from '../engine/homography'
+import type { Point2D, PoseLandmark, SwingPhase } from '../types/analysis'
+import { drawSkeleton, drawTrace } from './KineticChainPanel'
+import { phases } from './TopBar'
 
-export interface LiveCameraViewProps {
-  onBack:()=>void
-  onSessionComplete:(session:AnalysisSession)=>void
-  /** Respect canvas.dataset.showSkeleton and canvas.dataset.showTrajectory when drawing. */
-  onProcessFrame:(video:HTMLVideoElement,overlayCanvas:HTMLCanvasElement,timestampMs:number)=>LiveAnalysisState
-  onStartRecording:()=>void
-  onStopRecording:(videoUrl?:string)=>AnalysisSession|null
-  onOverlayChange?:(showSkeleton:boolean,showTrajectory:boolean)=>void
+function problem(e: unknown) {
+  switch ((e as Error)?.name) {
+    case 'NotAllowedError':
+      return '未获得相机权限。请在网站权限和系统设置中允许相机，再重试。'
+    case 'NotFoundError':
+      return '没有找到相机。请检查设备，或改为导入视频。'
+    case 'NotReadableError':
+      return '相机可能正被占用。请关闭其他使用相机的应用后重试。'
+    default:
+      return '无法打开相机。请使用系统浏览器重试，或直接导入视频。'
+  }
 }
 
-export function LiveCameraView(props:LiveCameraViewProps){
-  const video=useRef<HTMLVideoElement>(null)
-  const canvas=useRef<HTMLCanvasElement>(null)
-  const recorder=useRef<MediaRecorder|null>(null)
-  const recording=useRef(false)
-  const callbacks=useRef(props)
-  useEffect(()=>{callbacks.current=props})
-  const [facing,setFacing]=useState<'environment'|'user'>('environment')
-  const [attempt,setAttempt]=useState(0)
-  const [error,setError]=useState('')
-  const [notice,setNotice]=useState('')
-  const [ready,setReady]=useState(false)
-  const [mode,setMode]=useState<'idle'|'recording'|'saving'>('idle')
-  const [state,setState]=useState<LiveAnalysisState>()
-  const [skeleton,setSkeleton]=useState(true)
-  const [trajectory,setTrajectory]=useState(true)
-  useEffect(()=>{
-    const v=video.current!,overlay=canvas.current!
-    let stream:MediaStream|undefined
-    let cancelled=false,raf=0,last=0
-    setReady(false);setState(undefined);setError('');setNotice('')
-    function release(){
+export function LiveCameraView({
+  onBack,
+  onFinish,
+  onImport,
+}: {
+  onBack: () => void
+  onFinish: (b: Blob, lefty: boolean) => void
+  onImport: () => void
+}) {
+  const video = useRef<HTMLVideoElement>(null),
+    overlay = useRef<HTMLCanvasElement>(null)
+  const rec = useRef<MediaRecorder | null>(null)
+  const [facing, setFacing] = useState('environment')
+  const [lefty, setLefty] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [ready, setReady] = useState(false)
+  const [mode, setMode] = useState<'idle' | 'record' | 'saving'>('idle')
+  const [aspect, setAspect] = useState(16 / 9)
+  const [skeleton, setSkeleton] = useState(true),
+    [path, setPath] = useState(true)
+  const [info, setInfo] = useState({ pose: '准备模型', ball: false, fps: 0, seconds: 0 })
+  const origin = useRef(0)
+  const idle = mode === 'idle'
+  useEffect(() => {
+    const el = video.current!,
+      canvas = overlay.current!
+    let stream: MediaStream | undefined, scanner: Scanner | undefined
+    let remote: Awaited<ReturnType<typeof poseClient>>
+    let busy = false,
+      initializing = false,
+      stopped = false,
+      lastIndex = 16
+    let cancelled = false,
+      raf = 0,
+      last = -1,
+      previous = -1,
+      update = 0,
+      rate = 0
+    let pose: PoseLandmark[] = [],
+      wrists: Point2D[] = [],
+      balls: Point2D[] = []
+    let phase: SwingPhase = 'ready'
+    let lastArm = 0,
+      lastBall = 0
+    const ctx = canvas.getContext('2d')!
+    const stop = () => {
+      stopped = true
+      remote?.close()
       cancelAnimationFrame(raf)
-      stream?.getTracks().forEach(t=>t.stop())
-      if(v.srcObject===stream)v.srcObject=null
+      scanner?.pose.dispose()
+      stream?.getTracks().forEach((t) => t.stop())
+      if (el.srcObject === stream) el.srcObject = null
     }
-    function frame(now:number){
-      if(cancelled)return
-      if(v.readyState>=2 && v.videoWidth){
-        if(overlay.width!==v.videoWidth || overlay.height!==v.videoHeight){
-          overlay.width=v.videoWidth
-          overlay.height=v.videoHeight
+    async function tick(now: number) {
+      if (cancelled || stopped) return
+      raf = requestAnimationFrame(tick)
+      if (busy || el.readyState < 2 || !el.videoWidth || el.currentTime === previous || now - last < 45)
+        return
+      const w = el.videoWidth,
+        h = el.videoHeight
+      if (!scanner || canvas.width !== w || canvas.height !== h) {
+        scanner?.pose.dispose()
+        canvas.width = w
+        canvas.height = h
+        setAspect(w / h)
+        scanner = new Scanner(w, h, { ...DEFAULT_COURT_CALIBRATION, mode: 'free' }, 12, 672)
+        if (!remote && !initializing) {
+          initializing = true
+          void poseClient(true).then(async (client) => {
+            if (stopped) {
+              client?.close()
+              return
+            }
+            remote = client
+            if (!remote) await scanner?.pose.init()
+            initializing = false
+          })
         }
-        try{
-          const next=callbacks.current.onProcessFrame(v,overlay,now)
-          if(now-last>=80){setState({...next});last=now}
-        }catch{
-          setNotice('无法处理当前画面，请检查模型加载状态或重新进入实时镜头。')
-        }
+        pose = []
+        wrists = []
+        balls = []
       }
-      raf=requestAnimationFrame(frame)
+      if (now - last > 320) {
+        wrists = []
+        balls = []
+        phase = 'ready'
+      }
+      rate = last > 0 ? 0.85 * rate + (0.15 * 1000) / (now - last) : 0
+      last = now
+      previous = el.currentTime
+      busy = true
+      try {
+        const { ctx: read } = scanner
+        read.drawImage(el, 0, 0, read.canvas.width, read.canvas.height)
+        const f = remote ? await scanner.readAhead(now / 1000, true, remote.detect) : scanner.read(now / 1000)
+        if (remote) await scanner.finish()
+        if (stopped) return
+        const index = canvas.dataset.hand === 'left' ? 15 : 16
+        if (index !== lastIndex) {
+          wrists = []
+          lastIndex = index
+          phase = 'ready'
+        }
+        if (f.landmarks) {
+          pose = f.landmarks
+          const wrist = pose[index],
+            a = wrists[wrists.length - 1]
+          if (wrist && (wrist.visibility ?? 1) > 0.25) {
+            const speed = a
+              ? (Math.hypot(((wrist.x - a.x) * w) / h, wrist.y - a.y) * 1000) / Math.max(1, now - lastArm)
+              : 0
+            phase = classifySwingPhase(pose, speed, phase, index)
+            wrists.push(wrist)
+            lastArm = now
+            if (wrists.length > 12) wrists.shift()
+          } else {
+            wrists = []
+            phase = 'ready'
+          }
+        }
+        const prev = balls[balls.length - 1]
+        if (now - lastBall > 165) balls = []
+        const b = f.balls.find((p) => {
+          if (
+            p.area < 3 ||
+            p.area > 115 ||
+            !(((p.chroma ?? 0) > 0.29 && p.score > 0.32) || (p.score > 0.74 && p.area < 22))
+          )
+            return false
+          if (!prev || !balls.length) return true
+          const jump = Math.hypot(((p.x - prev.x) * w) / h, p.y - prev.y)
+          return jump > 0.007 && jump < 0.19
+        })
+        if (b) {
+          balls.push(b)
+          lastBall = now
+          if (balls.length > 10) balls.shift()
+        }
+        const viable =
+          balls.length > 2 &&
+          Math.hypot(
+            ((balls[0].x - balls[balls.length - 1].x) * w) / h,
+            balls[0].y - balls[balls.length - 1].y,
+          ) > 0.032
+        ctx.clearRect(0, 0, w, h)
+        if (canvas.dataset.pose === 'true') {
+          drawSkeleton(ctx, pose, w, h, h / 560, '#65f6ca')
+          drawTrace(ctx, wrists, w, h, h / 560, '#ffd061')
+        }
+        if (canvas.dataset.path === 'true' && viable) drawTrace(ctx, balls, w, h, h / 560, '#c4fc6a')
+        if (now - update > 190) {
+          setInfo({
+            fps: Math.round(rate),
+            pose:
+              initializing || scanner.pose.status === 'loading'
+                ? '模型加载中'
+                : !remote && scanner.pose.status !== 'ready'
+                  ? '模型未就绪'
+                  : !pose.length
+                    ? '等待入镜'
+                    : phases[phase],
+            ball: viable,
+            seconds: Math.floor((now - origin.current) / 1000),
+          })
+          update = now
+        }
+      } catch {
+        if (stopped) return
+        if (remote) {
+          remote.close()
+          remote = undefined
+          void scanner?.pose.init()
+        } else setMessage('当前画面无法分析，仍可录制后复盘。')
+      } finally {
+        busy = false
+      }
     }
-    async function open(){
-      if(!window.isSecureContext || !navigator.mediaDevices?.getUserMedia){
-        setError('需要支持相机的安全浏览器。请使用 npm run dev:https 或部署到 HTTPS 后重新打开。')
+    function interrupted() {
+      if (cancelled) return
+      setReady(false)
+      if (rec.current?.state === 'recording') rec.current.stop()
+      setError('相机连接已中断，请重新开启。')
+      stop()
+    }
+    async function open() {
+      setReady(false)
+      setMessage('')
+      setError('')
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        setError('当前页面不能调用相机。请用系统浏览器打开 HTTPS 网址。')
         return
       }
-      try{
-        stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing}},audio:false})
-        if(cancelled){release();return}
-        v.srcObject=stream
-        await v.play()
-        if(cancelled)return
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 },
+          },
+          audio: false,
+        })
+        if (cancelled) {
+          stop()
+          return
+        }
+        stream.getVideoTracks()[0].addEventListener('ended', interrupted)
+        el.srcObject = stream
+        await el.play()
+        if (cancelled) return
         setReady(true)
-        raf=requestAnimationFrame(frame)
-      }catch(e){
-        release()
-        if(!cancelled)setError(e instanceof DOMException && e.name==='NotAllowedError'
-          ?'相机权限被拒绝。请在浏览器的网站权限和系统设置中允许访问相机，再重试。'
-          :'无法打开镜头，请关闭占用相机的应用，检查设备后重试。')
+        raf = requestAnimationFrame(tick)
+      } catch (e) {
+        stop()
+        if (!cancelled) setError(problem(e))
       }
     }
-    void open()
-    return ()=>{
-      cancelled=true
-      const r=recorder.current
-      if(r){
-        r.onstop=null
-        r.ondataavailable=null
-        if(r.state!=='inactive')r.stop()
-        recorder.current=null
+    // Avoid a duplicate permission prompt on development remounts.
+    const timer = setTimeout(open, 0)
+    window.addEventListener('pagehide', interrupted)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      window.removeEventListener('pagehide', interrupted)
+      const r = rec.current
+      if (r) {
+        r.ondataavailable = r.onstop = r.onerror = null
+        if (r.state !== 'inactive') r.stop()
+        rec.current = null
       }
-      release()
-      if(recording.current){
-        recording.current=false
-        try { callbacks.current.onStopRecording() } catch { /* Best-effort cleanup. */ }
-      }
+      stop()
     }
-  },[facing,attempt])
-
-  function finish(url?:string){
-    recording.current=false
-    recorder.current=null
-    setMode('idle')
-    try{
-      const result=callbacks.current.onStopRecording(url)
-      if(result){
-        callbacks.current.onSessionComplete(url?{...result,videoUrl:result.videoUrl||url}:result)
-        if(url && result.videoUrl && url!==result.videoUrl)URL.revokeObjectURL(url)
-        return
+  }, [facing, retry])
+  function record() {
+    if (rec.current) {
+      if (rec.current.state === 'recording') {
+        setMode('saving')
+        rec.current.stop()
       }
-      setNotice('未识别到有效击球，请让全身和球场入镜后重新录制。')
-    }catch{setNotice('生成报告失败，请重新录制。')}
-    if(url)URL.revokeObjectURL(url)
-  }
-  function record(){
-    if(recording.current){
-      setMode('saving')
-      const r=recorder.current
-      if(r && r.state!=='inactive')r.stop()
-      else finish()
       return
     }
-    setNotice('')
-    try{props.onStartRecording()}catch{setNotice('无法启动分析，请重新进入镜头。');return}
-    recording.current=true
-    setMode('recording')
-    try{
-      const r=new MediaRecorder(video.current!.srcObject as MediaStream)
-      const chunks:Blob[]=[]
-      r.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)}
-      r.onstop=()=>{
-        if(recorder.current===r)finish(chunks.length?URL.createObjectURL(new Blob(chunks,{type:r.mimeType||chunks[0].type})):undefined)
+    try {
+      const mimeType = [
+        'video/mp4;codecs=avc1.42E01E',
+        'video/webm;codecs=vp8',
+        'video/mp4',
+        'video/webm',
+      ].find((m) => MediaRecorder.isTypeSupported(m))
+      const r = new MediaRecorder(video.current!.srcObject as MediaStream, {
+        ...(mimeType ? { mimeType } : {}),
+        videoBitsPerSecond: 3500000,
+      })
+      const chunks: Blob[] = []
+      r.ondataavailable = (e) => {
+        if (e.data.size) chunks.push(e.data)
+      }
+      r.onerror = () => {
+        setMessage('录制被中断，请检查可用存储空间。')
+        setMode('idle')
+        rec.current = null
+      }
+      r.onstop = () => {
+        if (r !== rec.current) return
+        rec.current = null
+        setMode('idle')
+        if (!chunks.length) setMessage('没有录到画面，请重试。')
+        else onFinish(new Blob(chunks, { type: r.mimeType || chunks[0].type }), lefty)
       }
       r.start(1000)
-      recorder.current=r
-    }catch{setNotice('浏览器不支持视频录制，本次仅保存分析数据。')}
+      rec.current = r
+      origin.current = performance.now()
+      setMode('record')
+      setInfo((v) => ({ ...v, seconds: 0 }))
+      setMessage('')
+    } catch {
+      setMessage('此浏览器只能实时预览。请用系统相机录制后导入。')
+    }
   }
-
-  const idle=mode==='idle'
-  const color=accent(state?.currentShotType??'forehand')
-  const hud='rounded-full bg-black/65 px-3 py-2 text-xs font-semibold backdrop-blur-md'
-  return <main className="safe-area fixed inset-0 z-40 flex flex-col justify-between overflow-y-auto bg-bg text-white tabular-nums">
-    <video className="absolute inset-0 size-full object-cover" ref={video} playsInline muted autoPlay/>
-    <canvas className="pointer-events-none absolute inset-0 size-full object-cover" ref={canvas}
-      data-show-skeleton={skeleton} data-show-trajectory={trajectory} hidden={!skeleton&&!trajectory}/>
-    <div className="relative space-y-3 p-4">
-      <div className="flex items-center justify-between">
-        <button className={icon+' bg-black/60'} disabled={!idle} aria-label="返回" onClick={props.onBack}><ArrowLeft size={20}/></button>
-        <span className={hud}>{idle?'实时镜头':'🔴 录制分析'} · {Math.round(state?.fps??0)} FPS</span>
-        <button className={icon+' bg-black/60'} disabled={!idle} aria-label="翻转镜头" onClick={()=>setFacing(facing==='user'?'environment':'user')}><SwitchCamera size={20}/></button>
+  return (
+    <main className="camera">
+      <header className="row">
+        <button className="icon" aria-label="返回" disabled={!idle} onClick={onBack}>
+          <ArrowLeft />
+        </button>
+        <h2>{idle ? '实时镜头' : '录制中 · ' + info.seconds + ' 秒'}</h2>
+        <button
+          className="icon"
+          disabled={!idle}
+          aria-label="翻转镜头"
+          onClick={() => setFacing(facing === 'user' ? 'environment' : 'user')}
+        >
+          <SwitchCamera />
+        </button>
+      </header>
+      {error && (
+        <div className="panel camera-error">
+          <p role="alert">{error}</p>
+          <div className="actions">
+            <button className="button" onClick={() => setRetry(retry + 1)}>
+              重试
+            </button>
+            <button className="button primary" onClick={onImport}>
+              导入视频
+            </button>
+          </div>
+        </div>
+      )}
+      <div
+        className="picture"
+        style={{
+          aspectRatio: aspect,
+          width: 'min(100%, ' + aspect * 58 + 'dvh)',
+          display: error ? 'none' : '',
+        }}
+      >
+        <video ref={video} muted playsInline autoPlay />
+        <canvas ref={overlay} data-hand={lefty ? 'left' : 'right'} data-pose={skeleton} data-path={path} />
       </div>
-      <div className="flex flex-wrap justify-between gap-2">
-        <span className={hud}>当前阶段 <b style={{color}}>{state?.poseDetected?hand(state.currentShotType)+' · '+phases[state.currentPhase]:'等待入镜'}</b></span>
-        <span className={hud}>已识别拍数 {state?.detectedShots??0}</span>
-        <span className={hud}>实时球速 <b className="text-lg" style={{color}}>{state?.ballDetected?Math.round(state.liveSpeedKmh):'—'}</b> km/h</span>
-      </div>
-    </div>
-    {error&&<div role="alert" className="relative mx-auto max-w-sm space-y-4 p-6 text-center text-sm">
-      <p>{error}</p><button className={pill} onClick={()=>setAttempt(attempt+1)}>重试</button>
-    </div>}
-    <div className="relative mx-auto w-full max-w-md space-y-3 bg-gradient-to-t from-black/90 to-transparent p-4">
-      {(notice||state?.recentTip)&&<div role="status" className={hud+' text-center'}>{notice||state?.recentTip}</div>}
-      <div className="flex justify-center gap-2">
-        <button aria-pressed={skeleton} className={pill+' aria-pressed:text-forehand'} onClick={()=>{setSkeleton(!skeleton);props.onOverlayChange?.(!skeleton,trajectory)}}><Bone size={16}/>骨骼叠加</button>
-        <button aria-pressed={trajectory} className={pill+' aria-pressed:text-forehand'} onClick={()=>{setTrajectory(!trajectory);props.onOverlayChange?.(skeleton,!trajectory)}}><Route size={16}/>球路追踪</button>
-      </div>
-      <button disabled={!ready||mode==='saving'} className={primary+' h-14 w-full !text-base'} onClick={record}>
-        <i className={'size-4 bg-red-600 '+(idle?'rounded-full':'rounded-sm')}/>
-        {idle?'开始录制分析':mode==='saving'?'正在生成报告…':'停止并查看报告'}
-      </button>
-    </div>
-  </main>
+      {!error && (
+        <section className="panel">
+          <div className="row">
+            <strong>{ready ? info.pose : '正在开启镜头…'}</strong>
+            <span>
+              {info.ball ? '球路候选' : '等待来球'} · {info.fps} fps
+            </span>
+          </div>
+          <p>{message || '实时显示骨架和移动球点。录制不含声音，停止后可校准场地并逐拍复盘。'}</p>
+          <div className="actions">
+            <button
+              className="link"
+              disabled={!idle}
+              aria-label="切换持拍手"
+              onClick={() => setLefty(!lefty)}
+            >
+              {lefty ? '左手' : '右手'}
+            </button>
+            <button className="link" aria-pressed={skeleton} onClick={() => setSkeleton(!skeleton)}>
+              <Bone />
+              骨架叠加
+            </button>
+            <button className="link" aria-pressed={path} onClick={() => setPath(!path)}>
+              <Route />
+              球路追踪
+            </button>
+          </div>
+          {typeof MediaRecorder !== 'undefined' ? (
+            <button className="button primary wide" disabled={!ready || mode === 'saving'} onClick={record}>
+              <Video />
+              {idle ? '开始录制' : mode === 'saving' ? '正在保存…' : '停止并复盘'}
+            </button>
+          ) : (
+            <p>此浏览器不能录制，请用系统相机录好后导入。</p>
+          )}
+        </section>
+      )}
+    </main>
+  )
 }

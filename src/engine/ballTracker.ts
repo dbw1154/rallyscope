@@ -1,113 +1,257 @@
-import type { BallPoint, Point2D } from '../types/analysis';
+import type { BallPoint, Point2D } from '../types/analysis'
 
-// Synchronous scratch space reused across frames. Never retain an ImageData.
-let weights = new Float32Array(0);
-let queue = new Int32Array(0);
-const unit = (n: number) => Math.max(0, Math.min(1, n));
+export interface Candidate extends Point2D {
+  score: number
+  area: number
+  chroma?: number
+}
+let weights = new Uint8Array(0)
+let queue = new Int32Array(0)
+const unit = (n: number) => Math.min(1, Math.max(0, n))
 
-export function detectBallInFrame(current: ImageData, previous: ImageData | null, lastBall: Point2D | null):
-  { point: Point2D; confidence: number } | null {
-  const { data, width, height } = current;
-  const old = previous?.width === width && previous.height === height ? previous.data : null;
-  const size = width * height;
+/** Find compact increases in luminance/chroma. A distant compressed ball can
+ * be 2 pixels wide and nearly grey. Keep alternatives until temporal linking. */
+export function candidates(current: ImageData, previous: ImageData | null) {
+  const { data: d, width: w, height: h } = current
+  const old = previous?.width === w && previous.height === h ? previous.data : null
+  const size = w * h
   if (weights.length < size) {
-    weights = new Float32Array(size);
-    queue = new Int32Array(size);
+    weights = new Uint8Array(size)
+    queue = new Int32Array(size)
   }
-  weights.fill(0, 0, size);
-  for (let i = 0; i < size; i++) {
-    const k = i * 4;
-    const r = data[k], g = data[k+1], b = data[k+2];
-    if (g < 135 || r < .53*g || r > 1.26*g || g-b < 65 || r-b < 35 || !data[k+3]) continue;
-    const motion = old ? unit((Math.abs(r-old[k])+Math.abs(g-old[k+1])+Math.abs(b-old[k+2])) / 160) : 1;
-    weights[i] = (.45 + .55 * (g-b)/255) * (.32 + .68*motion);
+  let n = 0
+  const seeds: number[] = []
+  for (let i = w + 1; i < size - w - 1; i++) {
+    const k = i * 4,
+      g = d[k + 1],
+      delta = g - (old ? old[k + 1] : 0)
+    if (g < 90) continue
+    if (delta < 10 && (g - d[k + 2] < 48 || !old || delta + old[k + 2] - d[k + 2] < 25)) continue
+    const r = d[k],
+      b = d[k + 2]
+    const shift = old ? delta + old[k + 2] - b : 0
+    const yellow = g - b
+    // Video chroma subsampling can leave the ball with the colour of the
+    // surrounding court. A compact neutral increase in luma still survives.
+    const luma = old && delta >= 20 && Math.abs(shift) < 25 && Math.abs(delta - r + old[k]) < 25
+    if (!luma) {
+      if (r < g * 0.52 || r > g + 40 || ((b > g + 20 || r < b - 25) && shift < 16)) continue
+      if (!old && yellow < 50) continue
+      if (delta < 28 && yellow < 15 && shift < 21) continue
+      if (delta < 42 && old && shift < 8) continue
+    }
+    weights[i] = Math.min(255, Math.max(0, delta) + Math.max(0, yellow) * 1.4)
+    seeds[n++] = i
   }
-  let best = .22;
-  let point: Point2D | undefined;
-  for (let i = 0; i < size; i++) {
-    if (!weights[i]) continue;
-    let count = 1, mass = 0, sx = 0, sy = 0;
-    let minX = width, maxX = 0, minY = height, maxY = 0;
-    queue[0] = i;
-    // Negative weights mark queued pixels.
-    weights[i] *= -1;
-    for (let j = 0; j < count; j++) {
-      const p = queue[j], w = -weights[p], x = p % width, y = Math.floor(p / width);
-      weights[p] = 0;
-      mass += w;
-      sx += w*x;
-      sy += w*y;
-      minX = Math.min(x, minX);
-      maxX = Math.max(x, maxX);
-      minY = Math.min(y, minY);
-      maxY = Math.max(y, maxY);
-      for (let row = Math.max(0,y-1); row <= Math.min(height-1,y+1); row++) {
-        for (let col = Math.max(0,x-1); col <= Math.min(width-1,x+1); col++) {
-          const q = row*width + col;
-          if (weights[q] > 0) {
-            weights[q] *= -1;
-            queue[count++] = q;
+  const result: Candidate[] = []
+  const limit = Math.max(50, size * 0.00045)
+  for (const s of seeds) {
+    if (!weights[s]) continue
+    let count = 1,
+      mass = 0,
+      sx = 0,
+      sy = 0,
+      max = 0,
+      chromaSum = 0
+    let x1 = w,
+      x2 = 0,
+      y1 = h,
+      y2 = 0
+    queue[0] = s
+    // Mark queued pixels by subtracting from the mask at enqueue.
+    const start = weights[s]
+    weights[s] = 0
+    for (let i = 0; i < count; i++) {
+      const p = queue[i],
+        k = p * 4
+      const val =
+        i === 0
+          ? start
+          : Math.min(
+              255,
+              Math.max(0, d[k + 1] - (old ? old[k + 1] : 0)) + Math.max(0, d[k + 1] - d[k + 2]) * 1.4,
+            )
+      const x = p % w,
+        y = (p / w) | 0
+      const r = d[k],
+        g = d[k + 1],
+        b = d[k + 2]
+      chromaSum += Math.max(0, Math.min(g - b, r - b + 9) - Math.max(0, r - g) * 2)
+      max = Math.max(val, max)
+      mass += val
+      sx += val * x
+      sy += val * y
+      x1 = Math.min(x1, x)
+      x2 = Math.max(x2, x)
+      y1 = Math.min(y1, y)
+      y2 = Math.max(y2, y)
+      for (let row = p - w; row <= p + w; row += w)
+        for (let j = row - 1; j <= row + 1; j++) {
+          if (weights[j]) {
+            queue[count++] = j
+            weights[j] = 0
           }
         }
-      }
     }
-    const dx = maxX-minX+1, dy = maxY-minY+1;
-    if (count > Math.max(120, size*.003) || Math.max(dx,dy) > 3*Math.min(dx,dy)) continue;
-    const x = (sx/mass+.5)/width, y = (sy/mass+.5)/height;
-    const continuity = lastBall ? .65 + .35*Math.exp(-8*Math.hypot(x-lastBall.x,y-lastBall.y)) : 1;
-    const score = mass/count * continuity * Math.min(1, .5 + count*.125) * Math.sqrt(count/(dx*dy));
+    const dx = x2 - x1 + 1,
+      dy = y2 - y1 + 1
+    if (count > limit || max < 21 || Math.max(dx, dy) > 7 * Math.min(dx, dy) || count / (dx * dy) < 0.26)
+      continue
+    const x = sx / mass,
+      y = sy / mass
+    // Reject bright boundaries of large moving objects using a surrounding ring.
+    const cx = Math.round(x),
+      cy = Math.round(y)
+    const rad = Math.min(16, Math.ceil(Math.max(dx, dy) * 0.6) + 2)
+    if (cx < rad || cy < rad || cx >= w - rad || cy >= h - rad) continue
+    const k = 4 * (cy * w + cx)
+    let edge = 0
+    for (let j = -1; j <= 1; j++) {
+      edge += d[k + 1 + 4 * rad * (j * w - 1)] + d[k + 1 + 4 * rad * (j * w + 1)]
+    }
+    edge += d[k + 1 - 4 * w * rad] + d[k + 1 + 4 * w * rad]
+    const contrast = d[k + 1] - edge / 8
+    if (contrast < 5 && d[k + 1] - d[k + 2] < 45) continue
+    const score =
+      unit(
+        (0.27 * max) / 152 +
+          (0.23 * mass) / (count * 115) +
+          (0.28 * contrast) / 90 +
+          (0.22 * Math.max(0, d[k + 1] - d[k + 2])) / 95,
+      ) *
+      Math.min(1, 0.4 + count / 5) *
+      Math.sqrt(count / (dx * dy))
+    const chroma = unit(chromaSum / count / 102)
+    if (score > 0.065) result.push({ x: (x + 0.5) / w, y: (y + 0.5) / h, score, area: count, chroma })
+  }
+  return result.sort((a, b) => b.score - a.score + 0.42 * ((b.chroma ?? 0) - (a.chroma ?? 0))).slice(0, 26)
+}
+
+export function detectBallInFrame(current: ImageData, previous: ImageData | null, lastBall: Point2D | null) {
+  let best = 0.22
+  let point: Point2D | undefined
+  for (const c of candidates(current, previous)) {
+    const score =
+      c.score * (lastBall ? 0.48 + 0.52 * Math.exp(-6 * Math.hypot(c.x - lastBall.x, c.y - lastBall.y)) : 1)
     if (score > best) {
-      best = score;
-      point = { x, y };
+      point = { x: c.x, y: c.y }
+      best = score
     }
   }
-  return point ? { point, confidence: unit(best) } : null;
+  return point ? { point, confidence: best } : null
 }
 
 export function smoothBallTrajectory(points: BallPoint[]): BallPoint[] {
-  const ordered = points.filter(p => [p.time,p.x,p.y].every(Number.isFinite)).sort((a,b) => a.time-b.time);
-  const samples = ordered.filter((p,i) => !i || ordered[i-1].time < p.time);
-  const clean = samples.filter((p,i) => {
-    const a = samples[i-1], b = samples[i+1];
-    if (!a || !b) return true;
-    const u = (p.time-a.time)/(b.time-a.time);
-    const error = Math.hypot(p.x-a.x-u*(b.x-a.x), p.y-a.y-u*(b.y-a.y));
-    return error <= Math.max(.075, .85*Math.hypot(b.x-a.x,b.y-a.y));
-  });
+  const ordered = points
+    .filter((p) => [p.time, p.x, p.y].every(Number.isFinite))
+    .sort((a, b) => a.time - b.time)
+  const samples = ordered.filter((p, i) => !i || ordered[i - 1].time < p.time)
+  const clean = samples.filter((p, i) => {
+    const a = samples[i - 1],
+      b = samples[i + 1]
+    if (!a || !b) return true
+    const u = (p.time - a.time) / (b.time - a.time)
+    const error = Math.hypot(p.x - a.x - u * (b.x - a.x), p.y - a.y - u * (b.y - a.y))
+    return error <= Math.max(0.075, 0.85 * Math.hypot(b.x - a.x, b.y - a.y))
+  })
   // A bounce changes vertical velocity abruptly. Keep the measured point and
   // never fit a single parabola across the two sides of that discontinuity.
-  const bounce = clean.map((p,i) => i >= 2 && i+1 < clean.length &&
-    clean[i-2].y < clean[i-1].y && p.y-clean[i-1].y > .005 && p.y-clean[i+1].y > .005);
+  const bounce = clean.map(
+    (p, i) =>
+      i >= 2 &&
+      i + 1 < clean.length &&
+      clean[i - 2].y < clean[i - 1].y &&
+      p.y - clean[i - 1].y > 0.005 &&
+      p.y - clean[i + 1].y > 0.005,
+  )
   // Local least squares in centered, scaled time, including irregular frame intervals.
-  const result = clean.map((p,i) => {
-    if (!i || i === clean.length-1 || clean.length < 4 || bounce[i]) return { ...p };
-    const window = clean.slice(bounce[i-1] ? i-1 : Math.max(0,i-2), bounce[i+1] ? i+2 : i+3);
-    const span = window[window.length-1].time-window[0].time;
-    const t = window.map(q => (q.time-p.time)/span);
-    const sum = (power: number) => t.reduce((s,n) => s+n**power,0);
-    const a = sum(1), b = sum(2), c = sum(3), d = sum(4);
-    const A = b*d-c*c, B = b*c-a*d, C = a*c-b*b;
-    const det = t.length*A+a*B+b*C;
-    if (Math.abs(det) < 1e-12) return { ...p };
-    const fit = (key: 'x'|'y') => unit(window.reduce((s,q,j) =>
-      s+q[key]*(A+B*t[j]+C*t[j]**2),0)/det);
-    return { ...p, x: fit('x'), y: fit('y') };
-  });
+  const result = clean.map((p, i) => {
+    if (!i || i === clean.length - 1 || clean.length < 4 || bounce[i]) return { ...p }
+    const window = clean.slice(bounce[i - 1] ? i - 1 : Math.max(0, i - 2), bounce[i + 1] ? i + 2 : i + 3)
+    const span = window[window.length - 1].time - window[0].time
+    const t = window.map((q) => (q.time - p.time) / span)
+    const sum = (power: number) => t.reduce((s, n) => s + n ** power, 0)
+    const a = sum(1),
+      b = sum(2),
+      c = sum(3),
+      d = sum(4)
+    const A = b * d - c * c,
+      B = b * c - a * d,
+      C = a * c - b * b
+    const det = t.length * A + a * B + b * C
+    if (Math.abs(det) < 1e-12) return { ...p }
+    const fit = (key: 'x' | 'y') =>
+      unit(window.reduce((s, q, j) => s + q[key] * (A + B * t[j] + C * t[j] ** 2), 0) / det)
+    return { ...p, x: fit('x'), y: fit('y') }
+  })
   // Interpolate supplied speed anchors. Without calibration use a rough screen
   // scale only; the video pipeline supplies court-based launch/landing anchors.
-  let left = -1, right = 0;
-  return result.map((p,i) => {
-    while (right < result.length && !Number.isFinite(result[right].speedKmh)) right++;
+  let left = -1,
+    right = 0
+  return result.map((p, i) => {
+    while (right < result.length && !Number.isFinite(result[right].speedKmh)) right++
     if (right === i) {
-      left = i;
-      right++;
-      return p;
+      left = i
+      right++
+      return p
     }
-    const a = result[left], b = result[right];
-    if (a && b) return { ...p, speedKmh: Math.round(Number(a.speedKmh) +
-      (Number(b.speedKmh)-Number(a.speedKmh))*(p.time-a.time)/(b.time-a.time)) };
-    const prev = result[i-1] ?? p, next = result[i+1] ?? p;
-    const speed = 3.6*Math.hypot(12*(next.x-prev.x),36*(next.y-prev.y))/Math.max(.001,next.time-prev.time);
-    return { ...p, speedKmh: a?.speedKmh ?? b?.speedKmh ?? Math.min(190,Math.round(speed)) };
-  });
+    const a = result[left],
+      b = result[right]
+    if (a && b)
+      return {
+        ...p,
+        speedKmh: Math.round(
+          Number(a.speedKmh) +
+            ((Number(b.speedKmh) - Number(a.speedKmh)) * (p.time - a.time)) / (b.time - a.time),
+        ),
+      }
+    const prev = result[i - 1] ?? p,
+      next = result[i + 1] ?? p
+    const speed =
+      (3.6 * Math.hypot(12 * (next.x - prev.x), 36 * (next.y - prev.y))) /
+      Math.max(0.001, next.time - prev.time)
+    return { ...p, speedKmh: a?.speedKmh ?? b?.speedKmh ?? Math.min(190, Math.round(speed)) }
+  })
+}
+
+// Global translation from a sparse luma grid. This motion is subtracted only
+// while associating candidates. The overlay stays in original frame space.
+export function cameraShift(image: ImageData, old: ImageData): Point2D {
+  const { width: w, height: h, data: a } = image,
+    b = old.data
+  const mx = Math.floor(w * 0.095),
+    my = Math.floor(h * 0.043)
+  if (mx < 5 || my < 4) return { x: 0, y: 0 }
+  const idx: number[] = []
+  for (let y = my; y < h - my; y += Math.ceil(h / 18)) {
+    for (let x = mx; x < w - mx; x += Math.ceil(w / 23)) {
+      const i = (y * w + x) * 4 + 1
+      if (Math.abs(b[i] - b[i - 12]) + Math.abs(b[i] - b[i + 12 * w]) > 8) idx.push(i)
+    }
+  }
+  if (idx.length < 12) return { x: 0, y: 0 }
+  let cost = Infinity,
+    dx = 0,
+    dy = 0
+  function check(x: number, y: number) {
+    const d = 4 * (y * w + x)
+    let error = (Math.abs(x) + Math.abs(y)) * 0.006 * idx.length
+    for (let i = 0; i < idx.length; i++) {
+      const k = idx[i]
+      error += Math.min(48, Math.abs(a[k + d] - b[k]))
+      if (error >= cost) return
+    }
+    cost = error
+    dx = x
+    dy = y
+  }
+  check(0, 0)
+  if (cost > idx.length * 3) {
+    for (let y = -my; y <= my; y += 4) for (let x = -mx; x <= mx; x += 4) check(x, y)
+    const u = dx,
+      v = dy
+    for (let y = Math.max(v - 4, -my); y <= Math.min(v + 4, my); y++)
+      for (let x = Math.max(u - 4, -mx); x <= Math.min(u + 4, mx); x++) check(x, y)
+  }
+  return { x: dx / w, y: dy / h }
 }

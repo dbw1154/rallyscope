@@ -8,9 +8,13 @@ interface InstallPrompt extends Event {
 }
 
 const ua = navigator.userAgent
-const embedded = /MicroMessenger/i.test(ua) ? '微信'
-  : /DingTalk/i.test(ua) ? '钉钉'
-  : /\bQQ\//i.test(ua) ? 'QQ' : null
+const embedded = /MicroMessenger/i.test(ua)
+  ? '微信'
+  : /DingTalk/i.test(ua)
+    ? '钉钉'
+    : /\bQQ\//i.test(ua)
+      ? 'QQ'
+      : null
 const ios = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
 const safari = ios && /Version\/.*Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS/i.test(ua)
 const mobile = ios || /Android|Mobile/i.test(ua)
@@ -38,9 +42,11 @@ async function copyLink(url: string) {
 }
 
 export function MobileShareBanner() {
-  const [hidden, setHidden] = useState(() =>
-    window.matchMedia('(display-mode: standalone)').matches ||
-    (navigator as Navigator & { standalone?: boolean }).standalone === true)
+  const [hidden, setHidden] = useState(
+    () =>
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true,
+  )
   const [install, setInstall] = useState<InstallPrompt | null>(null)
   const [toast, setToast] = useState('')
   const guide = useRef<HTMLDialogElement>(null)
@@ -67,7 +73,11 @@ export function MobileShareBanner() {
   }, [toast])
 
   async function addToHome() {
-    if (!install) return guide.current?.showModal()
+    if (!install) {
+      if (guide.current?.showModal) guide.current.showModal()
+      else setToast('轻点 Safari 分享菜单中的「添加到主屏幕」')
+      return
+    }
     setInstall(null)
     try {
       await install.prompt()
@@ -87,35 +97,65 @@ export function MobileShareBanner() {
         if (error instanceof Error && error.name === 'AbortError') return
       }
     }
-    setToast(await copyLink(url) ? '已复制链接' : '请从地址栏复制链接')
+    setToast((await copyLink(url)) ? '已复制链接' : '请从地址栏复制链接')
   }
 
   if (hidden || (!embedded && !mobile)) return null
-  const close = <button className={icon + ' text-slate-400'} aria-label="关闭提示"
-    onClick={() => setHidden(true)}><X size={16}/></button>
+  const close = (
+    <button className={icon} aria-label="关闭提示" onClick={() => setHidden(true)}>
+      <X size={16} />
+    </button>
+  )
 
-  if (embedded) return <aside className="flex items-center rounded-xl bg-card pl-3 text-xs leading-5 text-slate-300">
-    <span className="min-w-0 flex-1 py-2">检测到{embedded}内置浏览器 · 点击右上角「···」选择在浏览器打开，可启用实时镜头与添加到主屏幕</span>
-    {close}
-  </aside>
+  if (embedded)
+    return (
+      <aside className="flex items-center rounded-xl bg-card pl-3 text-xs leading-5">
+        <span className="min-w-0 flex-1 py-2">
+          检测到{embedded}内置浏览器 · 点击右上角「···」选择在浏览器打开，可启用实时镜头与添加到主屏幕
+        </span>
+        {close}
+      </aside>
+    )
 
-  return <aside className="flex flex-wrap items-center justify-end gap-1 pt-1" aria-label="安装和分享">
-    {(install || safari) && <button className={pill + ' text-forehand'} onClick={addToHome}>
-      <Download size={14}/>安装到手机桌面
-    </button>}
-    <button className={pill} onClick={share}><Share size={14}/>分享给球友</button>
-    {close}
-    {toast && <span role="status" className="fixed inset-x-0 bottom-16 z-50 mx-auto w-fit rounded-full bg-white px-4 py-2 text-xs text-bg">{toast}</span>}
-    <dialog ref={guide} aria-label="安装到手机桌面"
-      className="m-auto w-72 rounded-2xl border border-border bg-card p-4 text-sm text-white backdrop:bg-black/60">
-      <div className="flex items-center justify-between">
-        <strong>安装到手机桌面</strong>
-        <button className={icon} aria-label="关闭安装指南" onClick={() => guide.current?.close()}><X size={16}/></button>
-      </div>
-      <ol className="list-inside list-decimal space-y-2 py-2 text-slate-300">
-        <li>轻点 Safari 工具栏的 <Share className="inline text-forehand" size={16}/> 分享。</li>
-        <li>选择「添加到主屏幕」，轻点「添加」。</li>
-      </ol>
-    </dialog>
-  </aside>
+  return (
+    <aside className="flex flex-wrap items-center justify-end gap-1 pt-1" aria-label="安装和分享">
+      {(install || safari) && (
+        <button className={pill + ' text-forehand'} onClick={addToHome}>
+          <Download size={14} />
+          安装到手机桌面
+        </button>
+      )}
+      <button className={pill} onClick={share}>
+        <Share size={14} />
+        分享给球友
+      </button>
+      {close}
+      {toast && (
+        <span
+          role="status"
+          className="fixed inset-x-0 bottom-16 z-50 mx-auto w-fit rounded-full bg-card px-4 py-2 text-sm"
+        >
+          {toast}
+        </span>
+      )}
+      <dialog
+        ref={guide}
+        aria-label="安装到手机桌面"
+        className="m-auto w-72 rounded-2xl border border-border bg-card p-4 text-sm backdrop:bg-black/60"
+      >
+        <div className="flex items-center justify-between">
+          <strong>安装到手机桌面</strong>
+          <button className={icon} aria-label="关闭安装指南" onClick={() => guide.current?.close()}>
+            <X size={16} />
+          </button>
+        </div>
+        <ol className="list-inside list-decimal space-y-2 py-2">
+          <li>
+            轻点 Safari 工具栏的 <Share className="inline text-forehand" size={16} /> 分享。
+          </li>
+          <li>选择「添加到主屏幕」，轻点「添加」。</li>
+        </ol>
+      </dialog>
+    </aside>
+  )
 }

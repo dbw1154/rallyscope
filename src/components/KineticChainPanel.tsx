@@ -1,108 +1,258 @@
-import { useEffect, useRef, type RefObject } from 'react'
+import { useLayoutEffect, useMemo, useRef, type RefObject } from 'react'
 import { Bone, RotateCcw } from 'lucide-react'
-import type { CorePhase, PoseFrame, ShotRecord } from '../types/analysis'
-import { accent, card, hand, numberOf, phases, pill } from './TopBar'
-import { dot, drawDemo, line } from './MainPlayer'
+import type { CorePhase, Point2D, PoseFrame, ShotRecord, SwingPhase } from '../types/analysis'
+import { phaseAt } from '../engine/timeline'
+import { accent, phases } from './TopBar'
+import { drawDemo } from './demoCourt'
 
-const steps:CorePhase[]=['backswing','forward','contact','followThrough','finish']
-const bones=[[11,12,24,23,11],[11,13,15,17,19,15,21],[12,14,16,18,20,16,22],
-  [23,25,27,29,31,27],[24,26,28,30,32,28],[7,3,2,1,0,4,5,6,8],[9,10]]
-export interface KineticChainPanelProps {
-  shot:ShotRecord
-  currentPoseFrame?:PoseFrame
-  videoRef:RefObject<HTMLVideoElement|null>
-  showSkeleton:boolean
-  onToggleSkeleton:()=>void
-  onReplay:()=>void
-  onSeek:(seconds:number)=>void
+const steps: CorePhase[] = ['backswing', 'forward', 'contact', 'followThrough', 'finish']
+const bones = [
+  [11, 12],
+  [11, 23],
+  [12, 24],
+  [23, 24],
+  [11, 13],
+  [13, 15],
+  [12, 14],
+  [14, 16],
+  [23, 25],
+  [25, 27],
+  [27, 31],
+  [24, 26],
+  [26, 28],
+  [28, 32],
+]
+export function drawSkeleton(
+  ctx: CanvasRenderingContext2D,
+  l: PoseFrame['landmarks'],
+  w: number,
+  h: number,
+  s: number,
+  color: string,
+) {
+  const visible = (i: number) => l[i] && (l[i].visibility ?? 1) > 0.23
+  ctx.save()
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.shadowColor = '#06162892'
+  ctx.shadowBlur = 3
+  for (const [a, b] of bones) {
+    if (!visible(a) || !visible(b)) continue
+    ctx.beginPath()
+    ctx.moveTo(l[a].x * w, l[a].y * h)
+    ctx.lineTo(l[b].x * w, l[b].y * h)
+    ctx.lineWidth = 3 * s
+    ctx.strokeStyle = '#e1ecf6'
+    ctx.stroke()
+  }
+  if (visible(0) && visible(11) && visible(12)) {
+    const { x, y } = l[0]
+    ctx.beginPath()
+    ctx.moveTo(x * w, y * h)
+    ctx.lineTo(((l[11].x + l[12].x) * w) / 2, ((l[11].y + l[12].y) * h) / 2)
+    ctx.lineWidth = 3 * s
+    ctx.strokeStyle = '#e1ecf6'
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(x * w, y * h, 10 * s, 0, Math.PI * 2)
+    ctx.fillStyle = '#e1ecf6'
+    ctx.fill()
+  }
+  for (const i of [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]) {
+    if (!visible(i)) continue
+    ctx.beginPath()
+    ctx.arc(l[i].x * w, l[i].y * h, 4.5 * s, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+  }
+  ctx.restore()
+}
+export function drawTrace(
+  ctx: CanvasRenderingContext2D,
+  points: Point2D[],
+  w: number,
+  h: number,
+  s: number,
+  color: string,
+) {
+  ctx.save()
+  ctx.lineCap = 'round'
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1],
+      b = points[i]
+    if (Math.hypot(a.x - b.x, a.y - b.y) > 0.26) continue
+    ctx.globalAlpha = 0.2 + (0.8 * i) / points.length
+    ctx.beginPath()
+    ctx.moveTo(a.x * w, a.y * h)
+    ctx.lineTo(b.x * w, b.y * h)
+    ctx.strokeStyle = color
+    ctx.lineWidth = 5 * s
+    ctx.stroke()
+  }
+  const p = points[points.length - 1]
+  if (p) {
+    ctx.beginPath()
+    ctx.arc(p.x * w, p.y * h, 6 * s, 0, Math.PI * 2)
+    ctx.fillStyle = '#fff'
+    ctx.fill()
+  }
+  ctx.restore()
 }
 
-function paint(canvas:HTMLCanvasElement,video:HTMLVideoElement|null,f:PoseFrame,color:string,trace:boolean,skeleton:boolean){
-  const ctx=canvas.getContext('2d')
-  if(!ctx)return
-  const a=f.landmarks
-  const b=f.playerBox??{x:0,y:0,w:1,h:1}
-  const left=Math.min(b.x,f.racketTip?.x??1)
-  const right=Math.max(b.x+b.w,f.racketTip?.x??0)
-  const top=Math.min(b.y,f.racketTip?.y??1)
-  const bottom=Math.max(b.y+b.h,f.racketTip?.y??0)
-  const aspect=video?.videoWidth && video.videoHeight?video.videoWidth/video.videoHeight:1.6
-  const scale=Math.min(444/((right-left)*aspect||1),284/(bottom-top||1))
-  ctx.setTransform(1,0,0,1,0,0)
-  ctx.clearRect(0,0,480,360)
-  ctx.translate(240,200)
-  ctx.scale(scale*aspect/960,scale/600)
-  ctx.translate(-(left+right)*480,-(top+bottom)*300)
-  ctx.lineCap='round'
-  ctx.lineJoin='round'
-  if(!trace){
-    if(!video)drawDemo(ctx,f,color)
-    else if(video.readyState>=2)ctx.drawImage(video,0,0,960,600)
-    if(!skeleton)return
+export function phaseCue(shot: ShotRecord, phase: SwingPhase) {
+  const t = shot.phaseTimes
+  if (phase === 'ready') return '看准备站位，留意分腿垫步和第一次移动。'
+  if (phase === 'recovery') return '回位时把球拍带回身前，准备下一球。'
+  const offset = t[phase] - t.contact
+  const when =
+    phase === 'contact'
+      ? shot.contactSource === 'sound'
+        ? '动作与声音定位'
+        : shot.contactSource === 'motion'
+          ? '动作定位，待复核'
+          : shot.contactSource === 'manual'
+            ? '手动标记'
+            : '触球附近'
+      : (offset < 0 ? '触球前 ' : '触球后 ') + Math.abs(offset).toFixed(2) + ' 秒'
+  if (shot.coaching.phaseNotes) return when + ' · ' + shot.coaching.phaseNotes[phase]
+  const h = shot.impactHeight
+  const tips = {
+    backswing: '观察转肩和引拍是否同时开始。',
+    forward: '看髋部是否开始转动，再看手臂怎样跟上。',
+    contact:
+      h === undefined
+        ? '慢放核对球拍与球的位置。'
+        : h < -0.12
+          ? '这时持拍手低于髋部。'
+          : h > 0.94
+            ? '这时持拍手接近或高于肩线。'
+            : '这时持拍手在髋部到肩线之间。',
+    followThrough: '沿着腕部轨迹，检查送拍有没有中断。',
+    finish: '看收拍后能否顺势向场地中间回位。',
   }
-  const ink=trace?'#bacbdd':'#ffffff'
-  ctx.shadowColor='#02060d'
-  ctx.shadowBlur=5
-  for(const indices of bones){
-    const pts=indices.map(i=>a[i])
-    if(pts.every(p=>p && (p.visibility??1)>.15))line(ctx,pts,ink,indices[0]<10?2:5)
-  }
-  if(a[0] && a[11] && a[12]){
-    line(ctx,[a[0],{x:(a[11].x+a[12].x)/2,y:(a[11].y+a[12].y)/2}],ink,5)
-    dot(ctx,a[0],ink,17)
-  }
-  for(const i of [11,12,13,14,15,16,23,24,25,26,27,28])if(a[i])dot(ctx,a[i],color,7)
-  if(a[16] && f.racketTip)line(ctx,[a[16],f.racketTip],color,4)
-  const trail=f.wristTrail
-  if(trace && trail.length){
-    ctx.shadowColor=color
-    ctx.shadowBlur=12
-    for(let i=1;i<trail.length;i++){
-      ctx.globalAlpha=i/trail.length
-      line(ctx,[trail[i-1],trail[i]],color,4+6*ctx.globalAlpha)
+  return when + ' · ' + tips[phase]
+}
+
+export function KineticChainPanel({
+  shot,
+  frame,
+  videoRef,
+  time,
+  show,
+  onToggle,
+  onSeek,
+  onReplay,
+  lefty,
+  looping,
+}: {
+  shot: ShotRecord
+  frame?: PoseFrame
+  videoRef: RefObject<HTMLVideoElement | null>
+  time: number
+  show: boolean
+  lefty: boolean
+  looping: boolean
+  onToggle: () => void
+  onSeek: (t: number) => void
+  onReplay: () => void
+}) {
+  const left = useRef<HTMLCanvasElement>(null),
+    right = useRef<HTMLCanvasElement>(null)
+  const color = accent(shot),
+    phase = phaseAt(time, shot.phaseTimes)
+  const wrist = lefty ? 15 : 16
+  const view = useMemo(() => {
+    const boxes = shot.poseFrames.flatMap((f) => (f.playerBox?.h ? [f.playerBox] : []))
+    if (!boxes.length) return
+    const x = Math.min(...boxes.map((b) => b.x)),
+      y = Math.min(...boxes.map((b) => b.y))
+    return {
+      x,
+      y,
+      w: Math.max(...boxes.map((b) => b.x + b.w)) - x,
+      h: Math.max(...boxes.map((b) => b.y + b.h)) - y,
     }
-    ctx.globalAlpha=1
-    const tip=f.racketTip??trail[trail.length-1]
-    dot(ctx,tip,color,11)
-    dot(ctx,tip,'white',5)
-  }
-}
-
-export function KineticChainPanel(p:KineticChainPanelProps){
-  const {shot,currentPoseFrame:f,videoRef,showSkeleton}=p
-  const left=useRef<HTMLCanvasElement>(null),right=useRef<HTMLCanvasElement>(null)
-  const color=accent(shot.type)
-  useEffect(()=>{
-    if(!f)return
-    const video=videoRef.current
-    const redraw=()=>{if(left.current)paint(left.current,video,f,color,false,showSkeleton)}
+  }, [shot])
+  useLayoutEffect(() => {
+    const video = videoRef.current
+    const redraw = () => {
+      if (video && (video.seeking || video.readyState < 2)) return
+      const w = video?.videoWidth || 960,
+        h = video?.videoHeight || 600
+      const b = (time >= shot.startTime && time <= shot.endTime ? view : frame?.playerBox) ?? {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+      }
+      const z = Math.min(440 / (b.w * w || 1), 302 / (b.h * h || 1))
+      for (const el of [left.current, right.current]) {
+        const ctx = el?.getContext('2d')
+        if (!ctx) continue
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.clearRect(0, 0, 480, 360)
+        ctx.setTransform(z, 0, 0, z, 240 - (b.x + b.w / 2) * w * z, 194 - (b.y + b.h / 2) * h * z)
+        if (el === left.current) {
+          if (video) ctx.drawImage(video, 0, 0, w, h)
+          else drawDemo(ctx, frame, color)
+          if (!show) continue
+        }
+        if (!frame?.landmarks.length) continue
+        drawSkeleton(ctx, frame.landmarks, w, h, 1 / z, color)
+        const trail = frame.wristTrail.slice()
+        const tip = frame.landmarks[wrist]
+        if (tip && (tip.visibility ?? 1) > 0.23) trail.push(tip)
+        drawTrace(ctx, trail, w, h, 1 / z, '#ffd061')
+      }
+    }
     redraw()
-    if(right.current)paint(right.current,video,f,color,true,true)
-    video?.addEventListener('seeked',redraw)
-    video?.addEventListener('loadeddata',redraw)
-    return ()=>{
-      video?.removeEventListener('seeked',redraw)
-      video?.removeEventListener('loadeddata',redraw)
+    video?.addEventListener('seeked', redraw)
+    video?.addEventListener('loadeddata', redraw)
+    return () => {
+      video?.removeEventListener('seeked', redraw)
+      video?.removeEventListener('loadeddata', redraw)
     }
-  },[f,videoRef,color,showSkeleton])
-  return <section className={card}>
-    <header className="mb-2 flex flex-wrap items-center justify-between gap-1">
-      <h2 className="font-bold">动力链 <span className="ml-1 text-xs" style={{color}}>{f?phases[f.phase]:'未检测'}</span></h2>
-      <div className="flex gap-1">
-        <button className={pill+' !px-2'} aria-pressed={showSkeleton} style={{color:showSkeleton?color:undefined}} onClick={p.onToggleSkeleton}><Bone size={14}/>骨骼叠加</button>
-        <button className={pill+' !px-2'} onClick={p.onReplay}><RotateCcw size={14}/>0.25x 重播</button>
+  }, [frame, show, color, videoRef, time, view, shot, wrist])
+  return (
+    <section className="panel chain">
+      <div className="row">
+        <h2>
+          动力链 <small>{phases[phase]}</small>
+        </h2>
+        <div className="inline">
+          <button className="link" onClick={onToggle} aria-pressed={show}>
+            <Bone />
+            骨架
+          </button>
+          <button className="link" onClick={onReplay} aria-pressed={looping}>
+            <RotateCcw />
+            {looping ? '结束循环' : '0.25× 重播'}
+          </button>
+        </div>
       </div>
-    </header>
-    <div className="grid grid-cols-2 gap-2.5">
-      {[left,right].map((r,i)=><div key={i} className="relative aspect-4/3 overflow-hidden rounded-xl border border-border bg-[#0A0C0F]">
-        {f?<canvas className="size-full" ref={r} width={480} height={360}/>:<p className="grid h-full place-items-center text-xs text-slate-400">暂无姿态数据</p>}
-        <span className="absolute top-1.5 left-1.5 rounded-md bg-black/55 px-1.5 py-0.5 text-[11px] font-semibold">{i?'动作轨迹':numberOf(shot)+' '+hand(shot.type)}</span>
-      </div>)}
-    </div>
-    <div className="mt-2.5 grid grid-cols-[1fr_1fr_1.35fr_1fr_1fr] gap-1">
-      {steps.map(step=><button key={step} aria-pressed={f?.phase===step} onClick={()=>p.onSeek(shot.phaseTimes[step])}
-        className="min-h-10 rounded-lg border border-border bg-[#1B1F27] text-xs font-semibold text-slate-300"
-        style={f?.phase===step?{color,borderColor:color,background:color+'18'}:undefined}>{phases[step]}</button>)}
-    </div>
-  </section>
+      <div className="twin">
+        <div>
+          <canvas width="480" height="360" ref={left} aria-label="同步动作特写" />
+          <span>同步特写</span>
+        </div>
+        <div className="trace">
+          <canvas width="480" height="360" ref={right} aria-label="手腕动作轨迹" />
+          <span>手腕轨迹</span>
+          {!frame?.landmarks.length ? (
+            <p>此刻未跟到人体</p>
+          ) : (
+            frame.wristTrail.length < 2 && <em>手腕点不足</em>
+          )}
+        </div>
+      </div>
+      <div className="steps">
+        {steps.map((s) => (
+          <button key={s} aria-pressed={phase === s} onClick={() => onSeek(shot.phaseTimes[s])}>
+            {phases[s]}
+          </button>
+        ))}
+      </div>
+      <p className="phase-cue">{phaseCue(shot, phase)}</p>
+    </section>
+  )
 }

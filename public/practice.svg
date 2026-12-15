@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 700" fill="none">
+  <defs>
+    <linearGradient id="surface" x1=".9" y1=".05" x2=".1" y2=".98">
+      <stop stop-color="#37ad98"/><stop offset=".34" stop-color="#158d81"/><stop offset="1" stop-color="#005b58"/>
+    </linearGradient>
+    <radialGradient id="ball" cx=".74" cy=".24" r=".84">
+      <stop stop-color="#f6ff9a"/><stop offset=".31" stop-color="#def948"/>
+      <stop offset=".64" stop-color="#cbe92f"/><stop offset=".84" stop-color="#9bb924"/><stop offset=".95" stop-color="#729826"/><stop offset="1" stop-color="#96b930"/>
+    </radialGradient>
+    <linearGradient id="thread" x1=".2" y1=".9" x2=".82" y2=".1">
+      <stop stop-color="#b5c494"/><stop offset=".42" stop-color="#fbf9d5"/><stop offset="1" stop-color="#fffde9"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" x2=".85" y1="1" y2=".35">
+      <stop stop-color="#003b42" stop-opacity=".34"/><stop offset="1" stop-color="#003e43" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#001a1e" stop-opacity=".8"/><stop offset=".55" stop-color="#002c35" stop-opacity=".60"/>
+      <stop offset="1" stop-color="#052a35" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="noise" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".76" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <filter id="fuzz" x="-.05" y="-.05" width="1.1" height="1.1" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".42" numOctaves="3" result="fur"/>
+      <feDisplacementMap in="SourceGraphic" in2="fur" scale="6" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <clipPath id="rim"><circle r="154"/></clipPath>
+    <path id="seams" d="M-158 20 C-113 -33 -90 -122 -7 -110 C76 -97 40 64 171 37 M-135 94 C-36 44 -27 172 70 144"/>
+  </defs>
+  <path fill="url(#surface)" d="M0 0h800v700H0z"/>
+  <path fill="#066d73" d="M-20 278 637-20H-20z"/>
+  <path stroke="#e1f8e9" stroke-width="20" d="M-30 280 676-36 M632 -22 888 271 M-84 751 857 329"/>
+  <path fill="url(#shade)" d="M0 0h800v700H0z"/>
+  <path fill="#000" filter="url(#noise)" opacity=".25" d="M0 0h800v700H0z" style="mix-blend-mode:overlay"/>
+  <g transform="translate(382 369) rotate(-31)">
+    <ellipse rx="273" ry="159" fill="url(#shadow)" opacity=".82"/>
+    <ellipse cx="54" cy="28" rx="139" ry="93" fill="url(#shadow)"/>
+  </g>
+  <g transform="translate(450 295) rotate(-33)">
+    <g filter="url(#fuzz)">
+      <circle r="154" fill="url(#ball)"/>
+      <g clip-path="url(#rim)">
+        <use href="#seams" stroke="#aabe56" stroke-width="16"/>
+        <use href="#seams" stroke="url(#thread)" stroke-width="13"/>
+        <path d="M-160 -160h320v320h-320z" filter="url(#noise)" opacity=".46" style="mix-blend-mode:soft-light"/>
+      </g>
+    </g>
+  </g>
+</svg>
