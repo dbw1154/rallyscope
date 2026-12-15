@@ -3,9 +3,10 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
-declare const process: { env: { VITE_HTTPS?: string } };
+declare const process: { env: { VITE_HTTPS?: string; VITE_BASE_PATH?: string } };
 
 export default defineConfig(({ mode }) => ({
+  base: process.env.VITE_BASE_PATH || '/',
   plugins: [
     react(),
     tailwindcss(),

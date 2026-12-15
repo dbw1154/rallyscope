@@ -16,5 +16,6 @@ createRoot(root).render(
 );
 
 if (import.meta.env.PROD && window.isSecureContext && 'serviceWorker' in navigator) {
-  void navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
+  const base = import.meta.env.BASE_URL;
+  void navigator.serviceWorker.register(`${base}sw.js`, { scope: base, updateViaCache: 'none' }).catch(() => {});
 }
