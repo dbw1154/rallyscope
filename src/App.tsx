@@ -1,3 +1,4 @@
+import { Button } from 'glisse'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Home } from './components/Home'
 import { Undo2 } from 'lucide-react'
@@ -30,6 +31,7 @@ export default function App({ initial }: { initial?: Completed }) {
   const [recording, setRecording] = useState<{ blob: Blob; lefty: boolean }>()
   const [undo, setUndo] = useState<AnalysisSession>()
   const [time, setTime] = useState(() => session.shots[0]?.contactTime ?? 0)
+  const [dark, setDark] = useState(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false)
   const [playing, setPlaying] = useState(false)
   const [rate, setRate] = useState(1)
   const [loop, setLoop] = useState<ShotRecord>()
@@ -80,12 +82,15 @@ export default function App({ initial }: { initial?: Completed }) {
     },
     [seek],
   )
-  function open(s: Screen) {
-    pause()
-    resetLoop()
-    setRecording(undefined)
-    setScreen(s)
-  }
+  const open = useCallback(
+    (s: Screen) => {
+      pause()
+      resetLoop()
+      setRecording(undefined)
+      setScreen(s)
+    },
+    [pause, resetLoop],
+  )
   function load(data: Completed) {
     const next = data.session
     setHome(false)
@@ -163,15 +168,48 @@ export default function App({ initial }: { initial?: Completed }) {
       v?.removeEventListener('ended', ended)
     }
   }, [playing, rate, duration, loop, videoUrl])
-  const toggle = () => {
+  const toggle = useCallback(() => {
     setWarning('')
     if (playing) {
       pause()
       return
     }
-    if (time >= duration - 0.01) seek(0)
+    if (clock.current >= duration - 0.01) seek(0)
     setPlaying(true)
-  }
+  }, [duration, playing, pause, seek])
+  const homeAction = useCallback(() => {
+    pause()
+    resetLoop()
+    setHome(true)
+  }, [pause, resetLoop])
+  const switchTheme = useCallback(() => setDark((v) => !v), [])
+  const cameraAction = useCallback(() => open('live'), [open])
+  const uploadAction = useCallback(() => open('upload'), [open])
+  const reportAction = useCallback(() => open('summary'), [open])
+  const correct = useCallback(() => open('edit'), [open])
+  const toggleSkeleton = useCallback(() => setShow((v) => !v), [])
+  const toggleLoop = useCallback(() => {
+    if (!shot) return
+    if (loop) {
+      resetLoop()
+      return
+    }
+    if (!playing || clock.current < shot.startTime || clock.current >= shot.endTime) seek(shot.startTime)
+    setLoop(shot)
+    setPlaying(true)
+  }, [shot, loop, resetLoop, playing, seek])
+  const replay = useCallback(() => {
+    if (!shot) return
+    if (loop && rate === 0.25) {
+      pause()
+      resetLoop()
+      return
+    }
+    seek(shot.startTime)
+    setLoop(shot)
+    setRate(0.25)
+    setPlaying(true)
+  }, [shot, loop, rate, pause, resetLoop, seek])
   function edit(events: Contact[], t: number) {
     if (!scan) return
     setUndo(session)
@@ -215,32 +253,35 @@ export default function App({ initial }: { initial?: Completed }) {
     )
   const d = session.diagnostics
   return (
-    <main className="workspace">
+    <main
+      data-glisse-refraction={playing ? 'off' : undefined}
+      data-playing={playing}
+      data-theme={dark ? 'dark' : 'light'}
+      className={'workspace review ' + (dark ? 'night' : 'day')}
+    >
+      <div className="court-light" aria-hidden="true" />
       <TopBar
         session={session}
+        dark={dark}
+        onTheme={switchTheme}
         portable={!!initial}
-        onHome={() => {
-          pause()
-          resetLoop()
-          setHome(true)
-        }}
-        onLive={() => open('live')}
-        onUpload={() => open('upload')}
-        onReport={() => open('summary')}
+        onHome={homeAction}
+        onLive={cameraAction}
+        onUpload={uploadAction}
+        onReport={reportAction}
       />
       {undo && (
         <div className="row notice">
           <span>复盘已更新</span>
-          <button
-            className="link"
+          <Button
+            icon={<Undo2 />}
             onClick={() => {
               setResult({ ...result, session: undo })
               setUndo(undefined)
             }}
           >
-            <Undo2 />
             撤销校正
-          </button>
+          </Button>
         </div>
       )}
       {warning && <p role="alert">{warning}</p>}
@@ -266,12 +307,11 @@ export default function App({ initial }: { initial?: Completed }) {
             onToggle={toggle}
             onSelect={select}
             onSeek={seek}
-            onEdit={() => open('edit')}
+            onEdit={correct}
             onFailure={pause}
-            onRate={(r) => {
-              setLoop(undefined)
-              setRate(r)
-            }}
+            onRate={setRate}
+            looping={!!loop}
+            onLoop={toggleLoop}
           />
           {shot && <CoachingCard shot={shot} onReview={review} onPause={pause} />}
           {session.sourceType === 'live' && (
@@ -288,39 +328,39 @@ export default function App({ initial }: { initial?: Completed }) {
               videoRef={videoRef}
               time={time}
               show={show}
-              looping={!!loop}
+              onPause={pause}
+              playing={playing}
+              onPlay={toggle}
+              fps={session.fps}
+              looping={!!loop && rate === 0.25}
               lefty={session.courtCalibration.handedness === 'left'}
-              onToggle={() => setShow(!show)}
+              onToggle={toggleSkeleton}
               onSeek={seek}
-              onReplay={() => {
-                if (loop) {
-                  pause()
-                  resetLoop()
-                  return
-                }
-                seek(shot.startTime)
-                setLoop(shot)
-                setRate(0.25)
-                setPlaying(true)
-              }}
+              onReplay={replay}
             />
             <section className={'panel analysis' + (free ? ' free' : '')}>
               {!free && <CourtMinimap shots={shots} active={shot} onSelect={select} onPause={pause} />}
-              <MetricsCard shot={shot} free={free} demo={session.sourceType === 'demo'} />
+              <MetricsCard
+                shot={shot}
+                free={free}
+                time={time}
+                onSeek={seek}
+                demo={session.sourceType === 'demo'}
+              />
             </section>
           </div>
         ) : (
           <section className="panel empty">
             <h2>未确认击球</h2>
             <p>可以拖动原片，停在触球瞬间补一拍。没有证据的片段不会生成球速或落点。</p>
-            <button className="button primary" onClick={() => open('edit')}>
+            <Button variant="filled" onClick={() => open('edit')}>
               手动标记
-            </button>
+            </Button>
           </section>
         )}
       </div>
       <footer>
-        <span>Rallyscope 3.0 · 本机分析</span>
+        <span>Rallyscope 3.1 · 本机分析</span>
         {!initial && <MobileShareBanner />}
       </footer>
       {screen === 'summary' && (

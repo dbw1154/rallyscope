@@ -1,3 +1,4 @@
+import { Button, Glass } from 'glisse'
 import {
   ArrowUpRight,
   Camera,
@@ -23,38 +24,39 @@ export function Home({
   const base = import.meta.env.BASE_URL
   return (
     <main className="home">
+      <div className="court-light" aria-hidden="true" />
       <header className="topbar">
         <div className="brand">
           <img src={base + 'icon.svg'} alt="" />
           Rallyscope
         </div>
-        <button className="link" onClick={onReview}>
-          {resume ? <ArrowUpRight /> : <CirclePlay />}
+        <Button size="lg" onClick={onReview} icon={resume ? <ArrowUpRight /> : <CirclePlay />}>
           {resume ? '继续复盘' : '查看演示'}
-        </button>
+        </Button>
       </header>
-      <section className="welcome">
-        <img className="court-art" src={base + 'practice.svg'} alt="" />
+      <section className="welcome" data-theme="dark">
+        <div className="court-art" aria-hidden="true">
+          <img data-glisse-backdrop="" src={base + 'practice.svg'} alt="" />
+          <Glass className="focus-lens" variant="clear" />
+        </div>
         <div className="intro">
           <h1>网球训练复盘</h1>
           <p>
-            逐拍慢放，看清球路和挥拍。
+            慢放每一拍，看清球路和挥拍。
             <br />
-            每一拍，给你一条练习建议。
+            根据动作，找到下一组练习的重点。
           </p>
           <div className="launch">
-            <button className="button primary" aria-label="导入视频" onClick={onImport}>
-              <FileVideo />
+            <Button size="lg" variant="filled" icon={<FileVideo />} onClick={onImport}>
               导入视频
-            </button>
-            <button className="button soft" aria-label="实时镜头" onClick={onCamera}>
-              <Camera />
+            </Button>
+            <Button size="lg" icon={<Camera />} onClick={onCamera}>
               实时镜头
-            </button>
+            </Button>
           </div>
           <div className="local">
             <LockKeyhole />
-            视频在你的设备上分析
+            视频只在本机分析
           </div>
         </div>
       </section>

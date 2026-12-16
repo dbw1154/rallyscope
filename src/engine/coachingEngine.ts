@@ -291,7 +291,8 @@ function personalCue(frames: PoseFrame[], c: Context): CoachingAdvice {
 
 export function computeSessionSummary(shots: ShotRecord[]): AnalysisSession['summary'] {
   const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / (xs.length || 1)
-  const valid = (key: keyof ShotMetrics) => shots.map((s) => s.metrics[key]).filter(Number.isFinite)
+  const valid = (key: Exclude<keyof ShotMetrics, 'flight'>) =>
+    shots.map((s) => s.metrics[key]).filter(Number.isFinite)
   const speeds = valid('exitSpeedKmh')
   const forehandCount = shots.filter((s) => !s.typeUncertain && s.type === 'forehand').length
   const backhandCount = shots.filter((s) => !s.typeUncertain && s.type === 'backhand').length

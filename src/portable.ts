@@ -12,17 +12,21 @@ const size = 3 * 512 * 1024
 let embedded: Blob | undefined
 async function resources(url: string, signal: AbortSignal) {
   const module = document.querySelector<HTMLScriptElement>('script[type="module"]')
-  if (embedded && module)
+  if (embedded && module) {
+    // Keep only the bundled stylesheet. Glisse adds its own at startup.
+    const head = document.head.cloneNode(true) as HTMLHeadElement
+    head.querySelectorAll('style:not(#review-css)').forEach((el) => el.remove())
     return {
       video: embedded,
       template:
         '<!doctype html><html lang="zh-CN">' +
-        document.head.outerHTML +
+        head.outerHTML +
         '<body><div id="root">正在打开本机复盘…</div>' +
         splitAt +
         module.outerHTML +
         '</body></html>',
     }
+  }
   const [page, media] = await Promise.all([
     fetch(import.meta.env.BASE_URL + 'assets/portable-v3.txt', { signal }),
     fetch(url, { signal }),

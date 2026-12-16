@@ -1,6 +1,8 @@
+import { Button, Toolbar } from 'glisse'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Bone, Route, SwitchCamera, Video } from 'lucide-react'
 import { poseClient } from '../engine/poseClient'
+import { LiveTrail } from '../engine/liveTrail'
 import { Scanner } from '../engine/scan'
 import { classifySwingPhase } from '../engine/poseAnalyzer'
 import { DEFAULT_COURT_CALIBRATION } from '../engine/homography'
@@ -62,11 +64,10 @@ export function LiveCameraView({
       update = 0,
       rate = 0
     let pose: PoseLandmark[] = [],
-      wrists: Point2D[] = [],
-      balls: Point2D[] = []
+      wrists: Point2D[] = []
+    const trail = new LiveTrail()
     let phase: SwingPhase = 'ready'
-    let lastArm = 0,
-      lastBall = 0
+    let lastArm = 0
     const ctx = canvas.getContext('2d')!
     const stop = () => {
       stopped = true
@@ -103,11 +104,11 @@ export function LiveCameraView({
         }
         pose = []
         wrists = []
-        balls = []
+        trail.clear()
       }
       if (now - last > 320) {
         wrists = []
-        balls = []
+        trail.clear()
         phase = 'ready'
       }
       rate = last > 0 ? 0.85 * rate + (0.15 * 1000) / (now - last) : 0
@@ -143,33 +144,11 @@ export function LiveCameraView({
             phase = 'ready'
           }
         }
-        const prev = balls[balls.length - 1]
-        if (now - lastBall > 165) balls = []
-        const b = f.balls.find((p) => {
-          if (
-            p.area < 3 ||
-            p.area > 115 ||
-            !(((p.chroma ?? 0) > 0.29 && p.score > 0.32) || (p.score > 0.74 && p.area < 22))
-          )
-            return false
-          if (!prev || !balls.length) return true
-          const jump = Math.hypot(((p.x - prev.x) * w) / h, p.y - prev.y)
-          return jump > 0.007 && jump < 0.19
-        })
-        if (b) {
-          balls.push(b)
-          lastBall = now
-          if (balls.length > 10) balls.shift()
-        }
-        const viable =
-          balls.length > 2 &&
-          Math.hypot(
-            ((balls[0].x - balls[balls.length - 1].x) * w) / h,
-            balls[0].y - balls[balls.length - 1].y,
-          ) > 0.032
+        const balls = trail.push(f, w / h)
+        const viable = balls.length > 2
         ctx.clearRect(0, 0, w, h)
         if (canvas.dataset.pose === 'true') {
-          drawSkeleton(ctx, pose, w, h, h / 560, '#65f6ca')
+          drawSkeleton(ctx, pose, w, h, h / 560, '#65f6ca', index)
           drawTrace(ctx, wrists, w, h, h / 560, '#ffd061')
         }
         if (canvas.dataset.path === 'true' && viable) drawTrace(ctx, balls, w, h, h / 560, '#c4fc6a')
@@ -302,31 +281,27 @@ export function LiveCameraView({
     }
   }
   return (
-    <main className="camera">
+    <main className="camera" data-glisse-refraction="off">
+      <div className="court-light" aria-hidden="true" />
       <header className="row">
-        <button className="icon" aria-label="返回" disabled={!idle} onClick={onBack}>
-          <ArrowLeft />
-        </button>
+        <Button size="lg" icon={<ArrowLeft />} aria-label="返回" disabled={!idle} onClick={onBack} />
         <h2>{idle ? '实时镜头' : '录制中 · ' + info.seconds + ' 秒'}</h2>
-        <button
-          className="icon"
+        <Button
+          icon={<SwitchCamera />}
+          size="lg"
           disabled={!idle}
           aria-label="翻转镜头"
           onClick={() => setFacing(facing === 'user' ? 'environment' : 'user')}
-        >
-          <SwitchCamera />
-        </button>
+        />
       </header>
       {error && (
         <div className="panel camera-error">
           <p role="alert">{error}</p>
           <div className="actions">
-            <button className="button" onClick={() => setRetry(retry + 1)}>
-              重试
-            </button>
-            <button className="button primary" onClick={onImport}>
+            <Button onClick={() => setRetry(retry + 1)}>重试</Button>
+            <Button variant="filled" onClick={onImport}>
               导入视频
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -338,7 +313,7 @@ export function LiveCameraView({
           display: error ? 'none' : '',
         }}
       >
-        <video ref={video} muted playsInline autoPlay />
+        <video data-glisse-backdrop="" ref={video} muted playsInline autoPlay />
         <canvas ref={overlay} data-hand={lefty ? 'left' : 'right'} data-pose={skeleton} data-path={path} />
       </div>
       {!error && (
@@ -350,29 +325,43 @@ export function LiveCameraView({
             </span>
           </div>
           <p>{message || '实时显示骨架和移动球点。录制不含声音，停止后可校准场地并逐拍复盘。'}</p>
-          <div className="actions">
-            <button
-              className="link"
-              disabled={!idle}
-              aria-label="切换持拍手"
-              onClick={() => setLefty(!lefty)}
-            >
-              {lefty ? '左手' : '右手'}
-            </button>
-            <button className="link" aria-pressed={skeleton} onClick={() => setSkeleton(!skeleton)}>
-              <Bone />
-              骨架叠加
-            </button>
-            <button className="link" aria-pressed={path} onClick={() => setPath(!path)}>
-              <Route />
-              球路追踪
-            </button>
-          </div>
+          <Toolbar
+            className="camera-options"
+            aria-label="实时分析"
+            items={[
+              <Button aria-label="切换持拍手" disabled={!idle} onClick={() => setLefty(!lefty)}>
+                {lefty ? '左手' : '右手'}
+              </Button>,
+              <Button
+                icon={<Bone />}
+                aria-label="骨架叠加"
+                aria-pressed={skeleton}
+                tint={skeleton ? 'var(--action)' : 'var(--secondary)'}
+                onClick={() => setSkeleton(!skeleton)}
+              >
+                骨架<span className="camera-extra">叠加</span>
+              </Button>,
+              <Button
+                icon={<Route />}
+                aria-label="球路追踪"
+                aria-pressed={path}
+                tint={path ? 'var(--action)' : 'var(--secondary)'}
+                onClick={() => setPath(!path)}
+              >
+                球路<span className="camera-extra">追踪</span>
+              </Button>,
+            ]}
+          />
           {typeof MediaRecorder !== 'undefined' ? (
-            <button className="button primary wide" disabled={!ready || mode === 'saving'} onClick={record}>
-              <Video />
+            <Button
+              variant="filled"
+              icon={<Video />}
+              className="wide"
+              disabled={!ready || mode === 'saving'}
+              onClick={record}
+            >
               {idle ? '开始录制' : mode === 'saving' ? '正在保存…' : '停止并复盘'}
-            </button>
+            </Button>
           ) : (
             <p>此浏览器不能录制，请用系统相机录好后导入。</p>
           )}

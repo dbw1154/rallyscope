@@ -91,9 +91,20 @@ export function estimateShotMetrics(params: {
   const rpm = clamp(8 * speed + 210 * magnus, 400, 4400)
   const hundreds = (n: number) => Math.round(n / 100) * 100
   return {
+    flight: params.vertical
+      ? {
+          durationSec: t,
+          distanceM: distance,
+          launchHeightM: h,
+          initialVy: vy,
+          acceleration,
+          netSec: a.y >= HALF_COURT_M && b.y <= HALF_COURT_M ? netTime : undefined,
+        }
+      : undefined,
     exitSpeedKmh: Math.round(speed),
     apexHeightM: Math.round(height(clamp(vy / acceleration, 0, t)) * 10) / 10,
-    netClearanceCm: Math.round((height(netTime) - 0.914) * 100),
+    netClearanceCm:
+      b.y <= HALF_COURT_M && a.y >= HALF_COURT_M ? Math.round((height(netTime) - 0.914) * 100) : NaN,
     distanceFromBaselineM: distanceFromBaselineM(b),
     spinMinRpm: hundreds(Math.max(0, rpm - 600)),
     spinMaxRpm: hundreds(rpm + 600),

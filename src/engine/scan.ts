@@ -1,4 +1,4 @@
-import { candidates, cameraShift, type Candidate } from './ballTracker'
+import { ballColors, candidates, cameraShift, type Candidate } from './ballTracker'
 import { RealtimePoseEngine } from './poseAnalyzer'
 import type { CourtCalibration, PoseLandmark, Point2D } from '../types/analysis'
 
@@ -6,6 +6,8 @@ export type ScanFrame = {
   time: number
   landmarks?: PoseLandmark[]
   balls: Candidate[]
+  colors?: Candidate[]
+  dim?: Candidate[]
   motion: number
   pan?: Point2D
   ball?: Point2D | null
@@ -80,7 +82,14 @@ export class Scanner {
           }
         }
     }
-    const frame: ScanFrame = { time, balls, motion: (moving * 25) / (w * (h - top)) }
+    const dim: Candidate[] | undefined = this.baseline ? [] : undefined
+    const frame: ScanFrame = {
+      time,
+      balls,
+      colors: ballColors(image, this.previous, dim),
+      dim,
+      motion: (moving * 25) / (w * (h - top)),
+    }
     if (!this.baseline && this.previous) frame.pan = cameraShift(image, this.previous)
     this.previous = image
     return { frame, bins }

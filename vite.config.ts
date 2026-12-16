@@ -1,9 +1,8 @@
+import { readFileSync } from 'node:fs'
 import basicSsl from '@vitejs/plugin-basic-ssl'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig } from 'vite'
-
-declare const process: { env: { VITE_HTTPS?: string; VITE_BASE_PATH?: string } }
 
 export default defineConfig(({ mode }) => ({
   base: process.env.VITE_BASE_PATH || '/',
@@ -44,11 +43,16 @@ export default defineConfig(({ mode }) => ({
           .map((c) => (c.type === 'asset' && c.fileName.endsWith('.css') ? c.source : ''))
           .join('')
         const source = entry.code.replace(/<\/script/gi, '<\\/script')
+        const licenses = readFileSync('public/third-party-notices.txt', 'utf8')
+          .replace(/\r\n/g, '\n')
+          .replace(/-->/g, '—>')
         const page =
           '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
           '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' +
           "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; media-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:\">" +
-          '<title>Rallyscope · 离线复盘</title><style>' +
+          '<title>Rallyscope · 离线复盘</title><!--' +
+          licenses +
+          '--><style id="review-css">' +
           css +
           '</style></head><body><div id="root">正在打开本机复盘…</div>' +
           '<!--local-review-data--><script type="module">' +
@@ -72,10 +76,10 @@ export default defineConfig(({ mode }) => ({
   server: {
     host: true,
     port: 5173,
-    watch: { ignored: ['**/视频素材', '**/视频素材/**'] },
+    watch: { ignored: ['**/视频素材', '**/视频素材/**', '**/.codex-attachments/**'] },
     fs: {
       // Preserve Vite's default deny list and exclude local practice material.
-      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/视频素材/**'],
+      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/视频素材/**', '**/.codex-attachments/**'],
     },
   },
 }))

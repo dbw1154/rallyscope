@@ -1,11 +1,15 @@
-import { useLayoutEffect, useMemo, useRef, type RefObject } from 'react'
-import { Bone, RotateCcw } from 'lucide-react'
+import { Button, Slider, SegmentedControl, Toolbar } from 'glisse'
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { Bone, Maximize, Play, Pause, SkipBack, SkipForward } from 'lucide-react'
 import type { CorePhase, Point2D, PoseFrame, ShotRecord, SwingPhase } from '../types/analysis'
+import { frameCrop } from '../engine/framing'
 import { phaseAt } from '../engine/timeline'
 import { accent, phases } from './TopBar'
+import { Sheet } from './CoachingCard'
 import { drawDemo } from './demoCourt'
 
 const steps: CorePhase[] = ['backswing', 'forward', 'contact', 'followThrough', 'finish']
+const stageItems = steps.map((value) => ({ label: phases[value], value }))
 const bones = [
   [11, 12],
   [11, 23],
@@ -29,41 +33,65 @@ export function drawSkeleton(
   h: number,
   s: number,
   color: string,
+  wrist = 16,
+  diagram = false,
 ) {
   const visible = (i: number) => l[i] && (l[i].visibility ?? 1) > 0.23
+  const arm = (i: number) => i === wrist || i === wrist - 2
+  const core = '#66d9ff',
+    leg = '#bded6c',
+    grip = '#ffac84'
+  const tone = (i: number) =>
+    arm(i) ? grip : i > 24 ? leg : i === 15 || i === 16 || i === 13 || i === 14 ? color : core
   ctx.save()
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  ctx.shadowColor = '#06162892'
-  ctx.shadowBlur = 3
+  const stroke = (tint: string, size: number) => {
+    ctx.lineWidth = (size + 3) * s
+    ctx.strokeStyle = '#07141cdc'
+    ctx.stroke()
+    ctx.strokeStyle = tint
+    ctx.lineWidth = size * s
+    ctx.stroke()
+  }
+  if ([11, 12, 24, 23].every(visible)) {
+    ctx.beginPath()
+    for (const i of [11, 12, 24, 23]) ctx.lineTo(l[i].x * w, l[i].y * h)
+    ctx.closePath()
+    ctx.fillStyle = diagram ? '#5ad7fc2e' : '#58daf517'
+    ctx.fill()
+  }
   for (const [a, b] of bones) {
     if (!visible(a) || !visible(b)) continue
     ctx.beginPath()
     ctx.moveTo(l[a].x * w, l[a].y * h)
     ctx.lineTo(l[b].x * w, l[b].y * h)
-    ctx.lineWidth = 3 * s
-    ctx.strokeStyle = '#e1ecf6'
-    ctx.stroke()
+    stroke(tone(b), diagram ? 4.6 : 3.6)
   }
   if (visible(0) && visible(11) && visible(12)) {
-    const { x, y } = l[0]
+    const head = l[0],
+      x = (l[11].x + l[12].x) * 0.5 * w,
+      y = (l[11].y + l[12].y) * 0.5 * h
+    const r = Math.min(22 * s, Math.max(12 * s, Math.hypot(head.x * w - x, head.y * h - y) * 0.56))
     ctx.beginPath()
-    ctx.moveTo(x * w, y * h)
-    ctx.lineTo(((l[11].x + l[12].x) * w) / 2, ((l[11].y + l[12].y) * h) / 2)
-    ctx.lineWidth = 3 * s
-    ctx.strokeStyle = '#e1ecf6'
-    ctx.stroke()
+    ctx.moveTo(head.x * w, head.y * h)
+    ctx.lineTo(x, y)
+    stroke(core, 3.8)
     ctx.beginPath()
-    ctx.arc(x * w, y * h, 10 * s, 0, Math.PI * 2)
-    ctx.fillStyle = '#e1ecf6'
+    ctx.arc(head.x * w, head.y * h, r, 0, 2 * Math.PI)
+    ctx.fillStyle = diagram ? '#203d4e' : '#0d172238'
     ctx.fill()
+    stroke(core, 2.8)
   }
   for (const i of [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]) {
     if (!visible(i)) continue
     ctx.beginPath()
-    ctx.arc(l[i].x * w, l[i].y * h, 4.5 * s, 0, Math.PI * 2)
-    ctx.fillStyle = color
+    ctx.arc(l[i].x * w, l[i].y * h, (i === wrist ? 6.5 : 4.7) * s, 0, Math.PI * 2)
+    ctx.fillStyle = '#0e1d26'
     ctx.fill()
+    ctx.lineWidth = 2.5 * s
+    ctx.strokeStyle = tone(i)
+    ctx.stroke()
   }
   ctx.restore()
 }
@@ -144,6 +172,10 @@ export function KineticChainPanel({
   onReplay,
   lefty,
   looping,
+  onPause,
+  onPlay,
+  playing,
+  fps,
 }: {
   shot: ShotRecord
   frame?: PoseFrame
@@ -152,17 +184,25 @@ export function KineticChainPanel({
   show: boolean
   lefty: boolean
   looping: boolean
+  onPause: () => void
+  onPlay: () => void
+  playing: boolean
+  fps: number
   onToggle: () => void
   onSeek: (t: number) => void
   onReplay: () => void
 }) {
+  const [expanded, setExpanded] = useState(false)
+  const size = expanded ? 2 : 1
   const left = useRef<HTMLCanvasElement>(null),
     right = useRef<HTMLCanvasElement>(null)
   const color = accent(shot),
     phase = phaseAt(time, shot.phaseTimes)
   const wrist = lefty ? 15 : 16
   const view = useMemo(() => {
-    const boxes = shot.poseFrames.flatMap((f) => (f.playerBox?.h ? [f.playerBox] : []))
+    const boxes = shot.poseFrames
+      .filter((f) => Math.abs(shot.contactTime - f.time) < 0.82)
+      .flatMap((f) => (f.playerBox?.h ? [f.playerBox] : []))
     if (!boxes.length) return
     const x = Math.min(...boxes.map((b) => b.x)),
       y = Math.min(...boxes.map((b) => b.y))
@@ -185,24 +225,32 @@ export function KineticChainPanel({
         w: 1,
         h: 1,
       }
-      const z = Math.min(440 / (b.w * w || 1), 302 / (b.h * h || 1))
+      const { z, left: dx, top: dy } = frameCrop(b, frame?.playerBox, w, h)
+      const face = frame?.landmarks[0]
+      // Move both labels together. Hysteresis avoids flicker near centre.
+      const pair = left.current?.parentElement?.parentElement
+      if (pair && face) {
+        const x = face.x * w * z + dx
+        if (x < 216 && !pair.hasAttribute('data-label-right')) pair.setAttribute('data-label-right', '')
+        else if (x > 264 && pair.hasAttribute('data-label-right')) pair.removeAttribute('data-label-right')
+      }
       for (const el of [left.current, right.current]) {
         const ctx = el?.getContext('2d')
         if (!ctx) continue
         ctx.setTransform(1, 0, 0, 1, 0, 0)
-        ctx.clearRect(0, 0, 480, 360)
-        ctx.setTransform(z, 0, 0, z, 240 - (b.x + b.w / 2) * w * z, 194 - (b.y + b.h / 2) * h * z)
+        ctx.clearRect(0, 0, 480 * size, 360 * size)
+        ctx.setTransform(z * size, 0, 0, z * size, dx * size, dy * size)
         if (el === left.current) {
           if (video) ctx.drawImage(video, 0, 0, w, h)
           else drawDemo(ctx, frame, color)
           if (!show) continue
         }
         if (!frame?.landmarks.length) continue
-        drawSkeleton(ctx, frame.landmarks, w, h, 1 / z, color)
+        drawSkeleton(ctx, frame.landmarks, w, h, 1 / z, color, wrist, el === right.current)
         const trail = frame.wristTrail.slice()
         const tip = frame.landmarks[wrist]
         if (tip && (tip.visibility ?? 1) > 0.23) trail.push(tip)
-        drawTrace(ctx, trail, w, h, 1 / z, '#ffd061')
+        drawTrace(ctx, trail, w, h, 1 / z, '#ffaf85')
       }
     }
     redraw()
@@ -212,31 +260,60 @@ export function KineticChainPanel({
       video?.removeEventListener('seeked', redraw)
       video?.removeEventListener('loadeddata', redraw)
     }
-  }, [frame, show, color, videoRef, time, view, shot, wrist])
-  return (
-    <section className="panel chain">
+  }, [frame, show, color, videoRef, time, view, shot, wrist, size])
+  const move = (t: number) => onSeek(Math.min(shot.endTime - 0.001, Math.max(shot.startTime, t)))
+  const tools = useMemo(
+    () => (
+      <Toolbar
+        aria-label="动作工具"
+        items={[
+          <Button
+            className="skeleton-switch"
+            aria-label="骨架叠加"
+            title="骨架叠加"
+            size="md"
+            icon={<Bone />}
+            aria-pressed={show}
+            tint={show ? 'var(--action)' : 'var(--secondary)'}
+            onClick={onToggle}
+          >
+            <span className="bone-word">骨架</span>
+          </Button>,
+          [
+            { label: looping ? '结束循环' : '0.25× 重播', onSelect: onReplay, pressed: looping },
+            ...(!expanded
+              ? [
+                  {
+                    label: '放大动力链',
+                    icon: <Maximize />,
+                    onSelect: () => {
+                      onPause()
+                      setExpanded(true)
+                    },
+                  },
+                ]
+              : []),
+          ],
+        ]}
+      />
+    ),
+    [show, onToggle, looping, onReplay, expanded, onPause],
+  )
+  const content = (
+    <section className={expanded ? 'chain chain-zoom' : 'panel chain'}>
       <div className="row">
         <h2>
           动力链 <small>{phases[phase]}</small>
         </h2>
-        <div className="inline">
-          <button className="link" onClick={onToggle} aria-pressed={show}>
-            <Bone />
-            骨架
-          </button>
-          <button className="link" onClick={onReplay} aria-pressed={looping}>
-            <RotateCcw />
-            {looping ? '结束循环' : '0.25× 重播'}
-          </button>
-        </div>
+        {tools}
       </div>
       <div className="twin">
         <div>
-          <canvas width="480" height="360" ref={left} aria-label="同步动作特写" />
+          <canvas width={480 * size} height={360 * size} ref={left} aria-label="同步动作特写" />
           <span>同步特写</span>
         </div>
         <div className="trace">
-          <canvas width="480" height="360" ref={right} aria-label="手腕动作轨迹" />
+          <canvas width={480 * size} height={360 * size} ref={right} aria-label="手腕动作轨迹" />
           <span>手腕轨迹</span>
           {!frame?.landmarks.length ? (
             <p>此刻未跟到人体</p>
@@ -245,14 +322,49 @@ export function KineticChainPanel({
           )}
         </div>
       </div>
-      <div className="steps">
-        {steps.map((s) => (
-          <button key={s} aria-pressed={phase === s} onClick={() => onSeek(shot.phaseTimes[s])}>
-            {phases[s]}
-          </button>
-        ))}
-      </div>
+      {expanded && (
+        <div className="chain-time">
+          <Button
+            variant="filled"
+            icon={playing ? <Pause /> : <Play />}
+            aria-label={playing ? '暂停' : '播放'}
+            onClick={onPlay}
+          />
+          <Button icon={<SkipBack />} aria-label="前一帧" onClick={() => move(time - 1 / fps)} />
+          <Slider
+            aria-label="动作进度"
+            min={shot.startTime}
+            max={shot.endTime}
+            step={0.001}
+            value={Math.max(shot.startTime, Math.min(shot.endTime, time))}
+            onValueChange={move}
+          />
+          <Button icon={<SkipForward />} aria-label="后一帧" onClick={() => move(time + 1 / fps)} />
+        </div>
+      )}
+      <SegmentedControl
+        className="stages"
+        size="lg"
+        aria-label="动作阶段"
+        items={stageItems}
+        value={phase === 'ready' || phase === 'recovery' ? null : phase}
+        onValueChange={(s) => onSeek(shot.phaseTimes[s as CorePhase])}
+      />
       <p className="phase-cue">{phaseCue(shot, phase)}</p>
     </section>
+  )
+  return expanded ? (
+    <Sheet
+      wide
+      title={shot.label + ' · 动作放大'}
+      onClose={() => {
+        onPause()
+        setExpanded(false)
+      }}
+    >
+      {content}
+    </Sheet>
+  ) : (
+    content
   )
 }

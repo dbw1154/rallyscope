@@ -1,11 +1,20 @@
 import type { BallPoint, CourtCalibration, Point2D, PoseLandmark, ShotRecord } from '../types/analysis'
 import { projectImageToCourt, projectCourtToImage, SINGLES_WIDTH_M } from './homography'
+import { nearFace } from './ballTracker'
 import type { ScanFrame } from './scan'
+import {
+  sparseFlightFrames,
+  shortBounce,
+  hiddenBounce,
+  trimStationary,
+  extendArrival,
+  completeLaunch,
+} from './evidence'
 
 type Flight = Pick<
   ShotRecord,
   'trajectory' | 'landingCourt' | 'landingTime' | 'landingSource' | 'landingImage'
->
+> & { approach?: BallPoint[] }
 const missing = { x: NaN, y: NaN }
 const none = (trajectory: BallPoint[] = []): Flight => ({
   trajectory,
@@ -64,6 +73,8 @@ function follow(
   wrist: Point2D | undefined,
   ratio: number,
   incoming = false,
+  withColor = false,
+  arrival?: BallPoint,
 ) {
   const ordered = frames.filter((f) =>
     incoming
@@ -73,19 +84,44 @@ function follow(
   if (incoming) ordered.reverse()
   let sx = 0,
     sy = 0
+  let body: PoseLandmark[] | undefined
   const samples = ordered.map((f, i) => {
+    if (f.landmarks?.length) body = f.landmarks
+    const l = body
+    const nearTorso = (p: Point2D) => {
+      if (!l?.[24] || !l[11]) return false
+      const trunk = [l[11], l[12], l[23], l[24]]
+      const top = (l[11].y + l[12].y) / 2
+      const height = Math.max(0.035, (l[23].y + l[24].y) / 2 - top)
+      const x = trunk.map((q) => q.x)
+      return (
+        p.y >= top - 0.35 * height &&
+        p.y < top + height * 1.17 &&
+        p.x > Math.min(...x) - (height * 0.22) / ratio &&
+        p.x < Math.max(...x) + (height * 0.22) / ratio
+      )
+    }
     const shift = incoming ? ordered[i - 1]?.pan : f.pan
     if (i && shift) {
       sx += (incoming ? -1 : 1) * shift.x
       sy += (incoming ? -1 : 1) * shift.y
     }
-    return f.balls
+    const bright = withColor ? (f.colors ?? []).filter((p) => (p.chroma ?? 0) > 0.27 && p.area >= 8) : []
+    const options = bright.length
+      ? [
+          ...bright,
+          ...f.balls.filter((p) => !bright.some((q) => Math.hypot((p.x - q.x) * ratio, p.y - q.y) < 0.009)),
+        ]
+      : f.balls
+    return options
       .filter((p) => p.score > 0.132 && p.area >= 3)
       .slice(0, 12)
       .map((p) => ({
         x: p.x - sx,
         y: p.y - sy,
         original: p,
+        face: nearFace(p, l, ratio),
+        covered: withColor && !incoming && f.time > contact + 0.155 && nearTorso(p),
         t: (f.time - contact) * (incoming ? -1 : 1),
         time: f.time,
         area: p.area,
@@ -103,11 +139,18 @@ function follow(
         for (const b of samples[j]) {
           const dt = b.t - a.t
           if (dt <= 0 || dt > 0.139 || distance(a, b) / dt < 0.155 || distance(a, b) / dt > 3.9) continue
+          if (withColor && (a.area > b.area * 6 + 16 || b.area > a.area * 6 + 16)) continue
           const path = [a, b]
           let p = b,
             vx = (b.x - a.x) / dt,
             vy = (b.y - a.y) / dt
           const speed = Math.hypot(vx * ratio, vy)
+          if (withColor && incoming && (a.t > 0.168 || speed > 2.5)) continue
+          if (withColor && !incoming && vy > 0.56 && a.t < 0.09 && arrival) continue
+          const anchored = arrival && contact - arrival.time < 0.12
+          const h = clamp(a.t, 0, 0.115)
+          const mismatch = anchored ? distance(arrival, { x: a.x - h * vx, y: a.y - h * vy }) : 0
+          if (mismatch > 0.167) continue
           let err = 0
           for (let k = j + 1; k < samples.length; k++) {
             const gap = ordered[k] && Math.abs(ordered[k].time - p.time)
@@ -116,11 +159,15 @@ function follow(
               rank = 0,
               error = 0
             for (const q of samples[k]) {
-              const diff = distance(q, { x: p.x + vx * gap, y: p.y + vy * gap })
+              const lead = withColor && !incoming && speed > 0.6 && p.t < 0.27 ? gap / (1 + gap * 3.65) : gap
+              const diff = distance(q, { x: p.x + vx * lead, y: p.y + vy * lead })
               const tol = 0.0048 + gap * 0.132 + 0.22 * gap * Math.hypot(vx * ratio, vy)
               if (diff > tol || q.area > p.area * 4 + 9 || q.area * 4 + 9 < p.area) continue
               if (p.hue > 0.35 && q.hue < 0.08 && gap > 0.067) continue
-              const v = (1 - diff / tol) * (0.45 + q.score + q.hue)
+              const v =
+                (1 - diff / tol) *
+                (0.45 + q.score + q.hue) *
+                (withColor ? Math.min(1, 1.8 * Math.sqrt(q.area / p.area)) : 1)
               if (v > rank) {
                 rank = v
                 next = q
@@ -136,21 +183,43 @@ function follow(
           }
           const n = path.length,
             travel = Math.max(...path.map((q) => distance(a, q)))
-          if (n < 3 || travel < 0.037) continue
+          if (n < 3 || travel < (withColor && incoming ? 0.027 : 0.037)) continue
+          if (path.filter((p) => p.face).length >= Math.max(3, n * 0.54)) continue
           const lime = path.filter((q) => q.hue > 0.285).length
           const hue = path.reduce((s, q) => s + q.hue, 0) / n
           const mean = path.reduce((s, q) => s + q.score, 0) / n
           const noise = err / (n - 2)
+          if (withColor && (lime < 3 || hue < 0.22 || (n < 6 && a.t > 0.16))) continue
+          if (withColor && !incoming && path.filter((p) => p.covered).length >= Math.max(3, n * 0.48))
+            continue
           if (lime < 3 && (n < 6 || hue < 0.071 || travel < 0.075 || noise > 0.45 || mean < 0.33)) continue
-          if (lime >= 3 && n < 5 && (hue < 0.325 || speed < 0.36)) continue
+          if (lime >= 3 && n < 5 && (hue < 0.325 || speed < (withColor && hue > 0.52 ? 0.16 : 0.36))) continue
           if (noise > 0.57 || (speed < 0.24 && hue < 0.34)) continue
+          if (withColor && incoming && ratio < 1 && n <= 4 && hue < 0.6) continue
+          const core = path.slice(0, 5)
+          const colour = core.reduce((s, q) => s + q.hue * q.hue, 0) / core.length
+          const exiting =
+            !incoming &&
+            withColor &&
+            p.t < 0.29 &&
+            ((p.original.x > 0.945 && vx > 0) || (p.original.x < 0.055 && vx < 0))
+          const support = incoming ? 1 : Math.min(1, speed / 0.58) * Math.min(1, travel / 0.1)
+          if (withColor && incoming && colour < 0.23 && ratio < 1 && hue < 0.58) continue
+          if (withColor && !incoming && a.t < 0.105 && speed < 0.275 && hue < 0.53) continue
+          const weight = withColor
+            ? (exiting ? 2.2 : 1) *
+              (0.13 + colour * colour * 7) *
+              support *
+              (incoming ? 1 / (1 + 20 * Math.max(0, a.t - 0.045)) : 1)
+            : 1
           const value =
-            ((Math.min(13, n) * 0.2 + lime * 1.3) *
-              (mean + 0.22 + hue * 2.1) *
-              Math.min(1.6, travel / 0.125) *
-              Math.min(1, speed / 0.48) *
-              (1 - 0.83 * noise)) /
-            (1 + a.t * 2)
+            (weight *
+              ((Math.min(13, n) * 0.2 + lime * 1.3) *
+                (mean + 0.22 + hue * 2.1) *
+                (withColor && incoming ? Math.min(1.12, 0.75 + travel * 4) : Math.min(1.6, travel / 0.125)) *
+                Math.min(1, speed / 0.48) *
+                (1 - 0.83 * noise))) /
+            ((1 + a.t * (withColor ? 6 : 2)) * (1 + mismatch * 15))
           if (value > quality) {
             winner = path.map(({ original: { x, y }, time }) => ({ x, y, time, visible: true }))
             quality = value
@@ -197,7 +266,7 @@ function scoreCurve(rows: Row[], m: Curve, ratio: number, keep?: Dot[]) {
       }
     }
     if (chosen) {
-      if (n && t - last > 0.25 && n >= 4) break
+      if (n && ((t - last > 0.35 && n >= 3) || t - last > 0.44)) break
       n++
       first = Math.min(first, t)
       last = t
@@ -519,12 +588,13 @@ function fitFlight(
   if (best && best.error < 0.00006) return best
 }
 
-export function flightFor(
+function baseFlight(
   frames: ScanFrame[],
   contact: number,
   pose: PoseLandmark[],
   cal: CourtCalibration,
   ratio: number,
+  support = frames,
 ): Flight {
   const anchor = frames.flatMap((f) =>
     f.ball && f.time >= contact ? [{ ...f.ball, time: f.time, visible: true }] : [],
@@ -592,7 +662,7 @@ export function flightFor(
     })
     return none(clean.map((p) => ({ x: p.x, y: p.y, time: p.t + contact, visible: true })))
   }
-  const bounce = rebound(
+  let bounce = rebound(
     window.map((f) => {
       const t = f.time - contact
       return { t, dots: f.balls.map((p) => ({ ...p, t, u: travel(t) })) }
@@ -638,6 +708,7 @@ export function flightFor(
       }
     }
   }
+  if (!flight && !bounce) bounce = hiddenBounce(dots, support, contact, ratio, far, net)
   if (!flight && !bounce) return partial()
   const end = bounce?.point ?? flight!.end,
     d = bounce?.t ?? flight!.d
@@ -673,5 +744,93 @@ export function flightFor(
     landingImage: end,
     landingCourt: q,
     landingSource: tracked ? 'tracked' : 'projected',
+  }
+}
+
+// Keep arrival and departure separate. Blending samples from opposite sides of
+// impact makes the trajectory turn before reaching the racquet.
+export function flightFor(
+  frames: ScanFrame[],
+  contact: number,
+  pose: PoseLandmark[],
+  cal: CourtCalibration,
+  ratio: number,
+): Flight {
+  let base = baseFlight(frames, contact, pose, cal, ratio)
+  if (frames.some((f) => f.ball)) return base
+  const wrist = pose[cal.handedness === 'left' ? 15 : 16]
+  if (!wrist) return base
+  if (
+    cal.mode !== 'free' &&
+    (!base.trajectory.length || base.trajectory[base.trajectory.length - 1].time < contact) &&
+    frames.some((f) => f.dim?.length)
+  ) {
+    const extended = sparseFlightFrames(frames, ratio)
+    const found = baseFlight(extended, contact, pose, cal, ratio, frames)
+    if (found.trajectory.length >= 5 && found.trajectory[found.trajectory.length - 1].time > contact + 0.3)
+      base = found
+  }
+  const hasColor = frames.some((f) => f.colors?.length)
+  const tail = base.trajectory[base.trajectory.length - 1]
+  const returned = tail?.time < contact
+  let arrival = hasColor ? follow(frames, contact, wrist, ratio, true, true) : []
+  if (!arrival.length) arrival = returned ? base.trajectory : follow(frames, contact, wrist, ratio, true)
+  const last = arrival[arrival.length - 1]
+  if (!last || last.time < contact - 0.17 || Math.hypot((last.x - wrist.x) * ratio, last.y - wrist.y) > 0.33)
+    arrival = []
+  const free = cal.mode === 'free'
+  if (!free && hasColor) {
+    arrival = extendArrival(arrival, frames, contact, ratio)
+    if (!returned) base.trajectory = completeLaunch(base.trajectory, frames, contact, ratio)
+  }
+  if (hasColor && (free || !tail || returned)) {
+    const out = follow(frames, contact, wrist, ratio, false, true, arrival[arrival.length - 1])
+    if (
+      out.length &&
+      (!tail ||
+        returned ||
+        (out[0].time < base.trajectory[0].time + 0.045 && out.length >= base.trajectory.length * 0.7) ||
+        out[0].time < base.trajectory[0].time - 0.055)
+    ) {
+      const start = out[0],
+        end = out[out.length - 1]
+      const lifted = start.y - Math.min(...out.map((p) => p.y))
+      if (
+        (free || lifted > 0.075) &&
+        Math.hypot((start.x - wrist.x) * ratio, start.y - wrist.y) < 0.37 &&
+        (out.length >= 6 || start.time < contact + 0.16) &&
+        end.time > contact
+      )
+        return {
+          ...directBounce(free ? trimStationary(out, frames, ratio) : out, contact, cal),
+          approach: arrival,
+        }
+    }
+  }
+  if (!free && !base.landingImage) {
+    const bounce = shortBounce(base.trajectory, frames, contact, ratio)
+    if (bounce) {
+      const q = safeGround(bounce, cal)
+      if (q.x >= -1.6 && q.x <= 9.85 && q.y > 11.885 && q.y <= 21.82) {
+        return {
+          ...base,
+          approach: arrival,
+          trajectory: base.trajectory.filter((p) => p.time <= bounce.time),
+          landingTime: bounce.time,
+          landingCourt: q,
+          landingImage: { x: bounce.x, y: bounce.y },
+          landingSource: 'tracked',
+        }
+      }
+    }
+  }
+  return {
+    ...base,
+    approach: arrival,
+    trajectory: !base.trajectory.length
+      ? arrival
+      : free && !returned
+        ? trimStationary(base.trajectory, frames, ratio)
+        : base.trajectory,
   }
 }

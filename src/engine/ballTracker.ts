@@ -1,13 +1,139 @@
-import type { BallPoint, Point2D } from '../types/analysis'
+import type { BallPoint, Point2D, PoseLandmark } from '../types/analysis'
 
 export interface Candidate extends Point2D {
   score: number
   area: number
   chroma?: number
 }
+// Yellow court light reflected by a moving player's face can trace a smooth
+// line. Use a compact area around the nose and ears, in image-height units.
+export function nearFace(p: Point2D, pose: PoseLandmark[] | undefined, ratio: number) {
+  const head = pose?.[0]
+  if (!head || (head.visibility ?? 1) < 0.42) return false
+  const ears = pose?.[7] && pose?.[8] ? Math.hypot((pose[7].x - pose[8].x) * ratio, pose[7].y - pose[8].y) : 0
+  const radius = Math.min(0.055, Math.max(0.016, ears * 0.8))
+  return Math.hypot((p.x - head.x) * ratio, p.y - head.y) < radius
+}
 let weights = new Uint8Array(0)
 let queue = new Int32Array(0)
 const unit = (n: number) => Math.min(1, Math.max(0, n))
+
+// Colour gives an independent observation when the ball overlaps its previous
+// position, touches a border, or crosses a bright line. Stationary blobs are
+// deliberately still candidates here. Motion in court space is checked later.
+let tint = new Uint8Array(0)
+const tinted: number[] = []
+export function ballColors(
+  { width: w, height: h, data: d }: ImageData,
+  previous?: ImageData,
+  dim?: Candidate[],
+) {
+  const old = previous?.width === w && previous.height === h ? previous.data : null
+  const width = Math.ceil(w / 2),
+    stride = width + 2,
+    height = Math.ceil(h / 2)
+  const length = (height + 2) * stride
+  if (tint.length < length) tint = new Uint8Array(length)
+  if (queue.length < length) queue = new Int32Array(length)
+  let count = 0
+  for (let y = 0; y < height; y++) {
+    let at = (y + 1) * stride + 1,
+      k = 8 * w * y
+    for (let x = 0; x < width; x++, at++, k += 8) {
+      const g = d[k + 1]
+      if (g < 60) continue
+      const b = d[k + 2],
+        r = d[k],
+        sat = g - b
+      if (g >= 99 && sat >= 32 && r - b >= 20 && r <= g + 16 && r * 2 >= g && sat >= 0.24 * g) {
+        tint[at] = Math.min(255, sat + Math.min(50, r - b) - Math.max(0, r - g) * 3)
+      } else if (old) {
+        const delta = g - old[k + 1]
+        if (delta < 9) continue
+        const colorChange = sat - (old[k + 1] - old[k + 2])
+        if (colorChange > 18 && sat > 2 && r < g + 10 && r * 2 > g && g > 69) {
+          // Chroma subsampling dilutes the yellow in fast shutter streaks.
+          tint[at] = Math.min(143, 43 + colorChange + Math.min(20, sat))
+        } else if (dim && r - old[k] >= 4 && r <= g + 12 && g < 214 && colorChange >= -6) {
+          // The low values identify weak luma-only evidence for a later fit.
+          tint[at] = Math.min(34, delta + Math.max(0, colorChange))
+        } else continue
+      } else continue
+      tinted[count++] = at
+    }
+  }
+  const points: Candidate[] = []
+  const maxArea = Math.max(36, 0.00145 * w * h)
+  for (let i = 0; i < count; i++) {
+    const first = tinted[i]
+    if (!tint[first]) continue
+    let size = 1,
+      sx = 0,
+      sy = 0,
+      mass = 0,
+      peak = 0,
+      minX = w,
+      maxX = 0,
+      minY = h,
+      maxY = 0
+    // Use the high byte in the queue to retain the marked pixel's weight.
+    queue[0] = first | (tint[first] << 24)
+    tint[first] = 0
+    for (let z = 0; z < size; z++) {
+      const entry = queue[z],
+        p = entry & 0xffffff,
+        v = entry >>> 24
+      const x = (p % stride) - 1,
+        y = ((p / stride) | 0) - 1
+      mass += v
+      sx += v * x
+      sy += v * y
+      peak = Math.max(peak, v)
+      minX = Math.min(minX, x)
+      maxX = Math.max(maxX, x)
+      minY = Math.min(minY, y)
+      maxY = Math.max(maxY, y)
+      for (let r = p - stride; r <= p + stride; r += stride)
+        for (let j = r - 1; j <= r + 1; j++)
+          if (tint[j]) {
+            queue[size++] = j | (tint[j] << 24)
+            tint[j] = 0
+          }
+    }
+    const dx = maxX - minX + 1,
+      dy = maxY - minY + 1,
+      fill = size / (dx * dy)
+    if (size < 2 || size * 4 > maxArea || fill < 0.27 || Math.max(dx, dy) > 5 * Math.min(dx, dy)) continue
+    if (peak < 35) {
+      if (dim && peak >= 14 && size < 50 && fill > 0.34) {
+        const score = unit((0.1 + peak / 130 + mass / size / 120) * Math.sqrt(fill) * Math.min(1, size / 4))
+        dim.push({
+          x: ((2 * sx) / mass + 0.5) / w,
+          y: ((2 * sy) / mass + 0.5) / h,
+          area: size * 4,
+          chroma: 0,
+          score,
+        })
+      }
+      continue
+    }
+    const chroma = unit(((mass / size) * 0.65 + peak * 0.35 - 37) / 118)
+    const score = unit((0.22 + 0.78 * chroma) * Math.min(1, 0.5 + size / 10) * Math.sqrt(fill))
+    if (score > 0.125)
+      points.push({
+        x: ((2 * sx) / mass + 0.5) / w,
+        y: ((2 * sy) / mass + 0.5) / h,
+        area: size * 4,
+        chroma,
+        score,
+      })
+  }
+  if (dim && dim.length > 12) {
+    dim.sort((a, b) => b.score - a.score)
+    dim.length = 12
+  }
+  return points.sort((a, b) => b.score - a.score).slice(0, 12)
+}
 
 /** Find compact increases in luminance/chroma. A distant compressed ball can
  * be 2 pixels wide and nearly grey. Keep alternatives until temporal linking. */

@@ -1,6 +1,7 @@
+import { Button, Progress, SegmentedControl } from 'glisse'
 import { checkAbort } from '../engine/abort'
 import { useEffect, useRef, useState } from 'react'
-import { FileVideo, Film, FolderOpen, ShieldCheck } from 'lucide-react'
+import { Copy, FileVideo, Film, FolderOpen, ShieldCheck } from 'lucide-react'
 import { analyzeFile, type Scan } from '../engine/videoPipeline'
 import { autoCourt } from '../engine/autoCourt'
 import { DEFAULT_COURT_CALIBRATION, projectCourtToImage } from '../engine/homography'
@@ -205,6 +206,16 @@ export function UploadAnalyzerModal({
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState('')
   const [progress, setProgress] = useState(0)
+  const [copyState, setCopyState] = useState<'pending' | 'done' | 'fallback'>('pending')
+  const siteUrl = location.origin + location.pathname
+  async function copyAddress() {
+    try {
+      await navigator.clipboard.writeText(siteUrl)
+      setCopyState('done')
+    } catch {
+      setCopyState('fallback')
+    }
+  }
   const [error, setError] = useState('')
   const [key, setKey] = useState<string>()
   const [force, setForce] = useState(false)
@@ -235,6 +246,7 @@ export function UploadAnalyzerModal({
     const abort = new AbortController()
     controller.current = abort
     setMedia(undefined)
+    setCopyState('pending')
     setError('')
     setStage('正在检查画面和编码…')
     setProgress(0)
@@ -259,7 +271,11 @@ export function UploadAnalyzerModal({
         setError(
           !f.size
             ? '文件是空的，请先下载完整视频。'
-            : '未能读取画面。请先将原片下载到本机，换系统浏览器重试，或导出为 H.264 MP4。',
+            : e instanceof Error && e.message.startsWith('没有视频轨道')
+              ? e.message
+              : typeof VideoDecoder === 'undefined' && video.current?.error?.code === 4
+                ? '当前浏览器无法解码这段视频。请确认原片已下载到本机，再用系统浏览器或桌面版 Edge 打开本页。'
+                : '未能读取画面。请先将原片下载到本机，换系统浏览器重试，或导出为 H.264 MP4。',
         )
       }
     }
@@ -382,10 +398,9 @@ export function UploadAnalyzerModal({
             <strong>选择本地视频</strong>
             <span>选择相册视频，或拖入文件</span>
           </label>
-          <button className="link" onClick={() => choose(true)}>
-            <FolderOpen />
+          <Button icon={<FolderOpen />} onClick={() => choose(true)}>
             找不到视频？从文件中选择
-          </button>
+          </Button>
           <p className="privacy">
             <ShieldCheck />
             视频只在当前设备处理。
@@ -395,10 +410,9 @@ export function UploadAnalyzerModal({
             <p>看球路和落点，固定在底线后方，拍全两条单打边线和前后底线。</p>
             <p>看挥拍动作，侧面、斜后方和竖屏都可以。让近处球员全身和球拍入镜。</p>
           </div>
-          <button className="button wide" onClick={onDemo}>
-            <Film />
+          <Button icon={<Film />} onClick={onDemo}>
             查看十拍演示
-          </button>
+          </Button>
         </>
       )}
       {media && (
@@ -407,22 +421,23 @@ export function UploadAnalyzerModal({
             <span>
               {media.width} × {media.height} · {clock(media.duration)}
             </span>
-            <button className="link" disabled={busy} onClick={() => choose()}>
-              <FolderOpen />
+            <Button icon={<FolderOpen />} disabled={busy} onClick={() => choose()}>
               重新选择
-            </button>
+            </Button>
           </div>
           <Calibration media={media} cal={cal} setCal={setCal} disabled={busy} />
           {!busy && (
             <>
-              <div className="segments">
-                <button aria-pressed={cal.mode === 'baseline'} onClick={() => change('baseline')}>
-                  固定全场
-                </button>
-                <button aria-pressed={cal.mode === 'free'} onClick={() => change('free')}>
-                  自由机位
-                </button>
-              </div>
+              <SegmentedControl
+                aria-label="拍摄机位"
+                className="wide"
+                items={[
+                  { label: '固定全场', value: 'baseline' },
+                  { label: '自由机位', value: 'free' },
+                ]}
+                value={cal.mode}
+                onValueChange={(v) => change(v === 'free' ? 'free' : 'baseline')}
+              />
               <p>
                 {cal.mode === 'free'
                   ? '适合竖屏、侧拍和移动镜头。分析挥拍和可见球路，跳过场地距离与球速。'
@@ -431,17 +446,15 @@ export function UploadAnalyzerModal({
               </p>
               <div className="row">
                 <span>持拍手</span>
-                <div className="segments small">
-                  {(['right', 'left'] as const).map((h) => (
-                    <button
-                      key={h}
-                      aria-pressed={cal.handedness === h}
-                      onClick={() => setCal({ ...cal, handedness: h })}
-                    >
-                      {h === 'right' ? '右手' : '左手'}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedControl
+                  aria-label="持拍手"
+                  items={[
+                    { label: '右手', value: 'right' },
+                    { label: '左手', value: 'left' },
+                  ]}
+                  value={cal.handedness}
+                  onValueChange={(v) => setCal({ ...cal, handedness: v === 'right' ? 'right' : 'left' })}
+                />
               </div>
               {!valid(cal) && <p role="alert">请调整四角，边线不能交叉或重叠。</p>}
               {media.convert ? (
@@ -449,14 +462,14 @@ export function UploadAnalyzerModal({
               ) : (
                 <details>
                   <summary>画面黑屏或无法播放？</summary>
-                  <button className="link" onClick={() => pick(media.file, !force)}>
+                  <Button size="md" onClick={() => pick(media.file, !force)}>
                     改用兼容解码
-                  </button>
+                  </Button>
                 </details>
               )}
-              <button className="button primary wide" disabled={!valid(cal)} onClick={start}>
+              <Button variant="filled" className="wide" disabled={!valid(cal)} onClick={start}>
                 {cached ? '打开已有复盘' : '开始分析'}
-              </button>
+              </Button>
             </>
           )}
         </>
@@ -467,11 +480,11 @@ export function UploadAnalyzerModal({
             <span>{stage}</span>
             {busy && <b>{progress}%</b>}
           </div>
-          <progress value={busy ? progress : undefined} max={100} />
+          <Progress aria-label="处理进度" value={busy ? progress : undefined} max={100} />
           <p>请保持页面在前台。首次使用需加载动作模型。</p>
-          <button className="button wide" onClick={cancel}>
+          <Button className="wide" onClick={cancel}>
             {busy ? '取消分析' : '取消读取'}
-          </button>
+          </Button>
         </div>
       )}
       {recording && (!media || media.file === recording) && (
@@ -484,6 +497,25 @@ export function UploadAnalyzerModal({
         </a>
       )}
       {error && <p role="alert">{error}</p>}
+      {error &&
+        error.includes('浏览器') &&
+        /^https?:$/.test(location.protocol) &&
+        (copyState === 'fallback' ? (
+          <div className="inset">
+            <p>长按复制网址，在系统浏览器中打开</p>
+            <input
+              aria-label="页面地址"
+              className="site-url"
+              readOnly
+              value={siteUrl}
+              onFocus={(e) => e.currentTarget.select()}
+            />
+          </div>
+        ) : (
+          <Button icon={<Copy />} onClick={copyAddress}>
+            {copyState === 'done' ? '已复制网址' : '复制页面网址'}
+          </Button>
+        ))}
     </Sheet>
   )
 }

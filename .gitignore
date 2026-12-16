@@ -10,6 +10,7 @@ Thumbs.db
 
 # Private local practice footage and verification exports
 /视频素材/
+/.codex-attachments/
 *.mp4
 *.mov
 *.webm

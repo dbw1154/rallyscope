@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Download, Share, X } from 'lucide-react'
-import { icon, pill } from './TopBar'
+import { Button, Modal } from 'glisse'
 
 interface InstallPrompt extends Event {
   prompt(): Promise<void>
@@ -49,7 +49,7 @@ export function MobileShareBanner() {
   )
   const [install, setInstall] = useState<InstallPrompt | null>(null)
   const [toast, setToast] = useState('')
-  const guide = useRef<HTMLDialogElement>(null)
+  const [guide, setGuide] = useState(false)
 
   useEffect(() => {
     if (hidden || embedded || !mobile) return
@@ -74,7 +74,11 @@ export function MobileShareBanner() {
 
   async function addToHome() {
     if (!install) {
-      if (guide.current?.showModal) guide.current.showModal()
+      if (
+        typeof HTMLDialogElement !== 'undefined' &&
+        typeof HTMLDialogElement.prototype.showModal === 'function'
+      )
+        setGuide(true)
       else setToast('轻点 Safari 分享菜单中的「添加到主屏幕」')
       return
     }
@@ -101,11 +105,7 @@ export function MobileShareBanner() {
   }
 
   if (hidden || (!embedded && !mobile)) return null
-  const close = (
-    <button className={icon} aria-label="关闭提示" onClick={() => setHidden(true)}>
-      <X size={16} />
-    </button>
-  )
+  const close = <Button size="sm" icon={<X />} aria-label="关闭提示" onClick={() => setHidden(true)} />
 
   if (embedded)
     return (
@@ -120,15 +120,13 @@ export function MobileShareBanner() {
   return (
     <aside className="flex flex-wrap items-center justify-end gap-1 pt-1" aria-label="安装和分享">
       {(install || safari) && (
-        <button className={pill + ' text-forehand'} onClick={addToHome}>
-          <Download size={14} />
+        <Button size="md" icon={<Download />} onClick={addToHome}>
           安装到手机桌面
-        </button>
+        </Button>
       )}
-      <button className={pill} onClick={share}>
-        <Share size={14} />
+      <Button size="md" icon={<Share />} onClick={share}>
         分享给球友
-      </button>
+      </Button>
       {close}
       {toast && (
         <span
@@ -138,24 +136,22 @@ export function MobileShareBanner() {
           {toast}
         </span>
       )}
-      <dialog
-        ref={guide}
-        aria-label="安装到手机桌面"
-        className="m-auto w-72 rounded-2xl border border-border bg-card p-4 text-sm backdrop:bg-black/60"
-      >
-        <div className="flex items-center justify-between">
-          <strong>安装到手机桌面</strong>
-          <button className={icon} aria-label="关闭安装指南" onClick={() => guide.current?.close()}>
-            <X size={16} />
-          </button>
-        </div>
-        <ol className="list-inside list-decimal space-y-2 py-2">
-          <li>
-            轻点 Safari 工具栏的 <Share className="inline text-forehand" size={16} /> 分享。
-          </li>
-          <li>选择「添加到主屏幕」，轻点「添加」。</li>
-        </ol>
-      </dialog>
+      {guide && (
+        <Modal open onOpenChange={setGuide}>
+          <Modal.Header>
+            <Modal.Title>安装到手机桌面</Modal.Title>
+            <Modal.Close aria-label="关闭安装指南" />
+          </Modal.Header>
+          <Modal.Body>
+            <ol className="list-inside list-decimal space-y-2 py-2">
+              <li>
+                轻点 Safari 工具栏的 <Share className="inline text-forehand" size={16} /> 分享。
+              </li>
+              <li>选择「添加到主屏幕」，轻点「添加」。</li>
+            </ol>
+          </Modal.Body>
+        </Modal>
+      )}
     </aside>
   )
 }

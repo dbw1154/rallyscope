@@ -10,6 +10,7 @@ import type {
   SwingPhase,
 } from '../types/analysis'
 import { computeSessionSummary, generateShotCoaching } from './coachingEngine'
+import { traceFor } from './trace'
 import { flightFor, foot, safeGround } from './flight'
 import { estimateShotMetrics, fitVerticalMotion } from './physics'
 import { extractPlayerBox } from './poseAnalyzer'
@@ -123,6 +124,7 @@ export interface Contact {
   source: 'sound' | 'motion' | 'manual'
   strength: number
   manual?: { image: Point2D; time: number }
+  guides?: BallPoint[]
   type?: ShotRecord['type']
 }
 
@@ -335,7 +337,7 @@ export function makeSession(
     const typeUncertain = !event.type && (!facing || !pose.length || Math.abs(lateral) < 0.175)
     const label =
       String(i + 1).padStart(2, '0') + ' ' + (typeUncertain ? '挥拍' : type === 'forehand' ? '正手' : '反手')
-    const area = frames.slice(indexAt(frames, t - 0.7), indexAt(frames, Math.min(end, t + 1.95) + 0.001))
+    const area = frames.slice(indexAt(frames, start), indexAt(frames, Math.min(end, t + 1.95) + 0.001))
     const flight = flightFor(area, t, pose, cal, ratio)
     if (event.manual) {
       const m = event.manual
@@ -355,6 +357,7 @@ export function makeSession(
       const speed = Math.hypot(a.x - b.x, a.y - b.y) / (around[j].time - around[j - 1].time) / b.size
       if (speed < 26) wristSpeed = Math.max(wristSpeed, speed)
     }
+    const guides = event.guides?.filter((p) => p.time >= start && p.time <= end)
     const basic = {
       id: i + 1,
       type,
@@ -366,6 +369,8 @@ export function makeSession(
       phaseTimes,
       poseFrames,
       ...flight,
+      guides: guides?.length ? guides : undefined,
+      trace: traceFor(flight, area, t, pose[idx], ratio, cal.mode === 'free', guides),
       contactSource: event.source,
       confidence: event.source === 'motion' || !pose.length ? ('check' as const) : ('strong' as const),
       wristSpeed: wristSpeed || undefined,

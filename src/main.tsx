@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import App from './App'
 import { openReview } from './portable'
 import './index.css'
+import './review.css'
 
 const root = document.getElementById('root')
 

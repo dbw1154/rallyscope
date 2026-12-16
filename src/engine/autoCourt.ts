@@ -9,8 +9,20 @@ export function autoCourt({ width: w, height: h, data }: ImageData): CourtCalibr
   for (let p = 0; p < w * h; p++) {
     const k = p * 4,
       g = data[k + 1]
-    if (g > 146 && data[k] > g - 32 && data[k + 2] > g - 46 && Math.abs(data[k] - data[k + 2]) < 66)
+    const red = data[k],
+      blue = data[k + 2]
+    if (g > 146 && red > g - 32 && blue > g - 46 && Math.abs(red - blue) < 66) {
       mask[p] = 1
+      continue
+    }
+    // In a compressed camera recording the far baseline can be a single
+    // blue-tinted pixel. Look for a pale ridge with darker court on BOTH
+    // sides. Solid pale surfaces and one-sided transitions fail this test.
+    if (g < 104 || red < g - 35 || blue < g - 35 || Math.abs(red - blue) > 65) continue
+    const u = p % w
+    if (u < 3 || u >= w - 3 || p < w * 3 || p >= (h - 3) * w) continue
+    const brighter = (i: number) => g - data[i + 1] >= 9 && red - data[i] + (g - data[i + 1]) >= 23
+    if ((brighter(k - 12) && brighter(k + 12)) || (brighter(k - 12 * w) && brighter(k + 12 * w))) mask[p] = 1
   }
   function hLine(low: number, high: number, span: number) {
     let best = 0,
@@ -114,14 +126,20 @@ export function autoCourt({ width: w, height: h, data }: ImageData): CourtCalibr
         corner(near, left),
       ]
       if (corners.some((p) => p.x < 0 || p.x > 1)) continue
-      const stripe = support(corners[0], corners[1], 0)
-      if (stripe < 0.4) continue
+      const exact = support(corners[0], corners[1], 0)
+      // Require direct support plus agreement in a single pixel band when
+      // video resampling splits a very thin baseline across two scan lines.
+      if (exact < 0.15) continue
+      const stripe = exact >= 0.4 ? exact : exact * 0.45 + support(corners[0], corners[1], 1) * 0.55
       const cal: CourtCalibration = { mode: 'baseline', auto: true, corners }
       const line = (y: number, r: number) =>
         support(projectCourtToImage({ x: 0, y }, cal), projectCourtToImage({ x: 8.23, y }, cal), r)
       const service = line(18.285, Math.round(h * 0.014))
       if (service < 0.4) continue
-      const score = stripe + service + 0.36 * line(5.485, Math.round(h * 0.008)) + 0.5 * line(18.285, 2)
+      const opposite = line(5.485, Math.round(h * 0.008)),
+        close = line(18.285, 2)
+      if (stripe < 0.4 && (service < 0.8 || close < 0.7 || opposite < 0.48)) continue
+      const score = stripe + service + 0.36 * opposite + 0.5 * close
       if (score > best) {
         best = score
         chosen = cal

@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, Focus, Play, X } from 'lucide-react'
+import { memo, useState, type ReactNode } from 'react'
+import { Button, Modal } from 'glisse'
+import { Focus, Play } from 'lucide-react'
 import type { ShotRecord } from '../types/analysis'
 import { numberOf, hand, phases } from './TopBar'
 
@@ -7,45 +8,31 @@ export function Sheet({
   title,
   children,
   onClose,
+  wide = false,
 }: {
   title: string
   children: ReactNode
   onClose: () => void
+  wide?: boolean
 }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    const el = ref.current!
-    if (typeof el.showModal !== 'function') {
-      el.setAttribute('open', '')
-      el.classList.add('legacy-dialog')
-      return () => el.removeAttribute('open')
-    }
-    el.showModal()
-    return () => el.close()
-  }, [])
   return (
-    <dialog
-      className="sheet"
-      ref={ref}
-      aria-label={title}
-      onCancel={(e) => {
-        e.preventDefault()
-        onClose()
+    <Modal
+      open
+      onOpenChange={(v) => {
+        if (!v) onClose()
       }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
+      size="lg"
+      className={wide ? 'action-window' : 'review-window'}
+      data-glisse-refraction="off"
     >
-      <div>
-        <header>
-          <h2>{title}</h2>
-          <button className="icon" aria-label="关闭" onClick={onClose}>
-            <X />
-          </button>
-        </header>
+      <Modal.Header>
+        <Modal.Title>{title}</Modal.Title>
+        <Modal.Close aria-label="关闭" />
+      </Modal.Header>
+      <Modal.Body>
         <div className="sheet-content">{children}</div>
-      </div>
-    </dialog>
+      </Modal.Body>
+    </Modal>
   )
 }
 
@@ -68,23 +55,26 @@ export const CoachingCard = memo(function CoachingCard({
           <Focus />
           本拍建议
         </h2>
-        <button
-          className="link"
+        <Button
+          size="md"
           onClick={() => {
             onPause()
             setOpen(true)
           }}
         >
           练习方法
-          <ChevronRight />
-        </button>
+        </Button>
       </div>
       <strong>{c.headline}</strong>
       <p>{c.subtext}</p>
-      <button className="link replay-cue" onClick={() => onReview(shot.phaseTimes[focus])}>
-        <Play />
+      <Button
+        size="md"
+        className="replay-cue"
+        icon={<Play />}
+        onClick={() => onReview(shot.phaseTimes[focus])}
+      >
         回看{phases[focus]}
-      </button>
+      </Button>
       {open && (
         <Sheet title={'第 ' + numberOf(shot) + ' 拍 · ' + hand(shot)} onClose={() => setOpen(false)}>
           <h3>{c.headline}</h3>
@@ -95,15 +85,16 @@ export const CoachingCard = memo(function CoachingCard({
             <h3>下一组这样练</h3>
             <p>{c.drillSuggestion}</p>
           </div>
-          <button
-            className="button primary wide"
+          <Button
+            variant="filled"
+            className="wide"
             onClick={() => {
               onReview(shot.phaseTimes[focus])
               setOpen(false)
             }}
           >
             回看{phases[focus]}动作
-          </button>
+          </Button>
         </Sheet>
       )}
     </section>

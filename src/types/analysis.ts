@@ -35,6 +35,7 @@ export interface BallPoint extends Point2D {
   time: number
   speedKmh?: number
   visible?: boolean
+  marked?: boolean
 }
 
 export interface CourtCalibration {
@@ -45,7 +46,26 @@ export interface CourtCalibration {
   corners: [Point2D, Point2D, Point2D, Point2D]
 }
 
+/** Coordinates below have the frame-to-frame camera translation removed. */
+export interface ShotTrace {
+  camera: (Point2D & { time: number })[]
+  segments: {
+    part: 'incoming' | 'outgoing' | 'rebound'
+    points: BallPoint[]
+  }[]
+}
+
+export interface FlightProfile {
+  durationSec: number
+  distanceM: number
+  launchHeightM: number
+  initialVy: number
+  acceleration: number
+  netSec?: number
+}
+
 export interface ShotMetrics {
+  flight?: FlightProfile
   exitSpeedKmh: number
   spinMinRpm: number
   spinMaxRpm: number
@@ -87,6 +107,9 @@ export interface ShotRecord {
   impactHeight?: number
   typeUncertain?: boolean
   trajectory: BallPoint[]
+  approach?: BallPoint[]
+  guides?: BallPoint[]
+  trace?: ShotTrace
   poseFrames: PoseFrame[]
   coaching: CoachingAdvice
 }

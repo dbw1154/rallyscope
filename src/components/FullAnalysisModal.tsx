@@ -1,3 +1,4 @@
+import { Button } from 'glisse'
 import { Copy, Download } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Scan } from '../engine/scan'
@@ -69,7 +70,9 @@ export function FullAnalysisModal({
         avgExitSpeedKmh: count ? s.avgExitSpeedKmh : null,
         maxExitSpeedKmh: count ? s.maxExitSpeedKmh : null,
         avgDepthFromBaselineM: landed ? s.avgDepthFromBaselineM : null,
-        avgNetClearanceCm: count ? s.avgNetClearanceCm : null,
+        avgNetClearanceCm: shots.some((v) => Number.isFinite(v.metrics.netClearanceCm))
+          ? s.avgNetClearanceCm
+          : null,
       },
     })
     link.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
@@ -87,7 +90,15 @@ export function FullAnalysisModal({
         items={[
           ['平均出球速度', count ? fmt(s.avgExitSpeedKmh, 1) : '—', 'km/h'],
           ['最快出球', count ? fmt(s.maxExitSpeedKmh) : '—', 'km/h'],
-          ['有球路', shots.filter((a) => a.trajectory.length > 1).length, '拍'],
+          [
+            '有球路',
+            shots.filter((a) =>
+              a.trace
+                ? a.trace.segments.some((segment) => segment.points.length > 1)
+                : a.trajectory.length > 1,
+            ).length,
+            '拍',
+          ],
           ['有落点', landed, '拍'],
         ]}
       />
@@ -95,6 +106,23 @@ export function FullAnalysisModal({
         {count ? '速度仅统计 ' + count + ' 拍，含模型估算。' : '当前没有可估算速度的完整球路。'}
         {shots.some((a) => a.landingSource === 'projected') ? '落点包含推算值。' : ''}
       </p>
+      {d && (
+        <details>
+          <summary>球路和估速怎么看</summary>
+          <p>
+            浅色线代表来球，亮色线代表出球。实线根据连续球点平滑，长缺帧或推算的部分用虚线。暂停或打开「整拍」可看全程，球出画后不延长球路。
+          </p>
+          <p>
+            遇到漏点，可在「校正 / 补拍」的「球路」里逐帧点选网球。手动球点只修正画面轨迹，不会改变场地估算。
+          </p>
+          <p>
+            当前估速根据标定、飞行时间和高度变化推算，仅在出球到第一次落地之间显示。单机位看不清球缝旋转，无法可靠测量转速。
+          </p>
+          <p>
+            实心落点来自反弹跟踪或手动校正，虚线圈来自推算。球网下方的点表示本方落地。结果仅用于练习复盘。
+          </p>
+        </details>
+      )}
       {s.improvements.length > 0 && (
         <div className="inset">
           <h3>下一组优先练</h3>
@@ -110,17 +138,32 @@ export function FullAnalysisModal({
             {session.width} × {session.height} · {d.decoder} · {(d.elapsedMs / 1000).toFixed(1)} 秒
           </p>
           <p>
-            分析 {d.frames} 帧，人体识别 {d.poseFrames} / {d.poseAttempts} 次。
+            分析 {d.frames} 帧，人体识别 {d.poseFrames} / {d.poseAttempts} 次。 跟到来球{' '}
+            {
+              shots.filter((s) => s.trace?.segments.some((p) => p.part === 'incoming' && p.points.length > 1))
+                .length
+            }{' '}
+            拍， 跟到出球{' '}
+            {
+              shots.filter((s) => s.trace?.segments.some((p) => p.part === 'outgoing' && p.points.length > 1))
+                .length
+            }{' '}
+            拍。
             {d.audio ? '已结合音轨辅助切拍。' : '未使用音轨。'}
           </p>
         </details>
       )}
       {import.meta.env.PROD && scan && (
         <div>
-          <button className="button primary wide" disabled={progress !== undefined} onClick={exportFile}>
-            <Download />
+          <Button
+            className="wide"
+            icon={<Download />}
+            variant="filled"
+            loading={progress !== undefined}
+            onClick={exportFile}
+          >
             {progress === undefined ? '保存离线复盘' : '正在打包 ' + progress + '%'}
-          </button>
+          </Button>
           <p>文件含视频和当前校正记录。用电脑浏览器打开即可回看，无需重新分析。请妥善保管。</p>
         </div>
       )}
@@ -142,12 +185,11 @@ export function FullAnalysisModal({
         ))}
       </div>
       <div className="actions">
-        <button className="button" onClick={download}>
-          <Download />
+        <Button icon={<Download />} onClick={download}>
           导出 JSON
-        </button>
-        <button
-          className="button"
+        </Button>
+        <Button
+          icon={<Copy />}
           onClick={async () => {
             try {
               await navigator.clipboard.writeText(summary)
@@ -157,9 +199,8 @@ export function FullAnalysisModal({
             }
           }}
         >
-          <Copy />
           复制摘要
-        </button>
+        </Button>
       </div>
       {message.startsWith('长按') && <textarea readOnly value={summary} />}
     </Sheet>
