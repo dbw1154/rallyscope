@@ -20,7 +20,7 @@ import { MobileShareBanner } from './components/MobileShareBanner'
 import { poseAt, revise, type Contact } from './engine/timeline'
 import type { AnalysisSession, ShotRecord } from './types/analysis'
 
-type Screen = 'review' | 'live' | 'summary' | 'upload' | 'edit'
+type Screen = 'review' | 'live' | 'summary' | 'upload' | 'retry' | 'edit'
 const demo = (): Completed => ({ session: createDemoSession() })
 
 export default function App({ initial }: { initial?: Completed }) {
@@ -229,12 +229,13 @@ export default function App({ initial }: { initial?: Completed }) {
         }}
       />
     )
-  const upload = screen === 'upload' && (
+  const upload = (screen === 'upload' || screen === 'retry') && (
     <UploadAnalyzerModal
       onClose={() => open('review')}
       onDone={load}
       previous={result}
       recording={recording?.blob}
+      retryFile={screen === 'retry' ? result.retryFile : undefined}
       lefty={recording?.lefty}
       onDemo={() => load(demo())}
     />
@@ -252,6 +253,7 @@ export default function App({ initial }: { initial?: Completed }) {
       </>
     )
   const d = session.diagnostics
+  const basic = !!d && !d.poseFrames && d.model !== 'ready'
   return (
     <main
       data-glisse-refraction={playing ? 'off' : undefined}
@@ -285,13 +287,28 @@ export default function App({ initial }: { initial?: Completed }) {
         </div>
       )}
       {warning && <p role="alert">{warning}</p>}
-      {d && !d.poseFrames && (
-        <p className="notice">
-          {d.model !== 'ready'
-            ? '动作模型不可用，请联网刷新并检查浏览器图形加速。'
-            : '没有连续识别到球员，请换用全身入镜的视频。'}
-          仍可手动标记击球。
-        </p>
+      {basic ? (
+        <section className="notice basic-review">
+          <div>
+            <h3>快速复盘</h3>
+            <p>
+              {d?.audio
+                ? '根据声音和可见球路标出可能的击球，请回看核对。'
+                : '没有可用的击球声，可在触球时手动标记。'}
+              本次未启用人体骨架。
+            </p>
+          </div>
+          {result.retryFile && (
+            <Button variant="filled" onClick={() => open('retry')}>
+              重试动作识别
+            </Button>
+          )}
+        </section>
+      ) : (
+        d &&
+        !d.poseFrames && (
+          <p className="notice">没有连续识别到球员，请换用全身入镜的视频。仍可手动标记击球。</p>
+        )
       )}
       <div className="layout">
         <div className="column">
@@ -313,7 +330,7 @@ export default function App({ initial }: { initial?: Completed }) {
             looping={!!loop}
             onLoop={toggleLoop}
           />
-          {shot && <CoachingCard shot={shot} onReview={review} onPause={pause} />}
+          {shot && !basic && <CoachingCard shot={shot} onReview={review} onPause={pause} />}
           {session.sourceType === 'live' && (
             <a className="link" download="训练回放" href={videoUrl}>
               保存录制视频
@@ -322,26 +339,29 @@ export default function App({ initial }: { initial?: Completed }) {
         </div>
         {shot ? (
           <div className="column">
-            <KineticChainPanel
-              shot={shot}
-              frame={frame}
-              videoRef={videoRef}
-              time={time}
-              show={show}
-              onPause={pause}
-              playing={playing}
-              onPlay={toggle}
-              fps={session.fps}
-              looping={!!loop && rate === 0.25}
-              lefty={session.courtCalibration.handedness === 'left'}
-              onToggle={toggleSkeleton}
-              onSeek={seek}
-              onReplay={replay}
-            />
+            {!basic && (
+              <KineticChainPanel
+                shot={shot}
+                frame={frame}
+                videoRef={videoRef}
+                time={time}
+                show={show}
+                onPause={pause}
+                playing={playing}
+                onPlay={toggle}
+                fps={session.fps}
+                looping={!!loop && rate === 0.25}
+                lefty={session.courtCalibration.handedness === 'left'}
+                onToggle={toggleSkeleton}
+                onSeek={seek}
+                onReplay={replay}
+              />
+            )}
             <section className={'panel analysis' + (free ? ' free' : '')}>
               {!free && <CourtMinimap shots={shots} active={shot} onSelect={select} onPause={pause} />}
               <MetricsCard
                 shot={shot}
+                basic={basic}
                 free={free}
                 time={time}
                 onSeek={seek}
@@ -360,7 +380,7 @@ export default function App({ initial }: { initial?: Completed }) {
         )}
       </div>
       <footer>
-        <span>Rallyscope 3.1 · 本机分析</span>
+        <span>Rallyscope 3.1.1 · 本机分析</span>
         {!initial && <MobileShareBanner />}
       </footer>
       {screen === 'summary' && (

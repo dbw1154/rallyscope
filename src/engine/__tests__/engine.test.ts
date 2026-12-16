@@ -160,14 +160,15 @@ it('retries GPU initialization on CPU and releases the detector', async () => {
     .mockRejectedValueOnce(new Error('WebGL unavailable'))
     .mockResolvedValueOnce({ close, detectForVideo: () => ({ landmarks: [[{ x: 0.4, y: 0.5 }]] }) })
   vi.doMock('@mediapipe/tasks-vision', () => ({
-    FilesetResolver: { forVisionTasks: async () => ({}) },
     PoseLandmarker: { createFromOptions: create },
   }))
   const engine = new RealtimePoseEngine()
+  const bundle = { model: new Blob(['test']), loader: new Blob(), wasm: new Blob() }
   try {
-    await Promise.all([engine.init(), engine.init()])
+    await Promise.all([engine.init(false, bundle), engine.init(false, bundle)])
     expect(engine.status).toBe('ready')
     expect(create.mock.calls.map((call) => call[1].baseOptions.delegate)).toEqual(['GPU', 'CPU'])
+    expect(create.mock.calls[1][1].baseOptions.modelAssetBuffer).toEqual(new TextEncoder().encode('test'))
     expect(engine.detectForVideo({ readyState: 2 } as HTMLVideoElement, 1)).toHaveLength(1)
   } finally {
     engine.dispose()

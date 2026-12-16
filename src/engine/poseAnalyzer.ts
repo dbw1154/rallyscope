@@ -1,4 +1,6 @@
 import type { PoseLandmarker } from '@mediapipe/tasks-vision'
+import { checkAbort, withIdleLimit } from './abort'
+import { loadPoseAssets, type PoseAssets } from './modelAssets'
 import type { Point2D, PoseLandmark, ShotType, SwingPhase } from '../types/analysis'
 
 const unit = (n: number) => Math.max(0, Math.min(1, n))
@@ -75,51 +77,59 @@ export class RealtimePoseEngine {
   private generation = 0
   private lastMs = -1
 
-  init(cpuOnly = false): Promise<void> {
+  private setup?: AbortController
+
+  init(cpuOnly = false, assets?: PoseAssets): Promise<void> {
     if (this.pending) return this.pending
     this.status = 'loading'
     const id = ++this.generation
-    this.pending = new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.generation === id) {
-          this.generation++
-          this.status = 'fallback'
-        }
-        resolve()
-      }, 35000)
-      this.load(id, cpuOnly)
-        .catch(() => {
-          if (id === this.generation) this.status = 'fallback'
-        })
-        .finally(() => {
-          clearTimeout(timer)
-          resolve()
-        })
+    this.setup = new AbortController()
+    this.pending = withIdleLimit(this.setup.signal, assets ? 8500 : 35000, (signal) =>
+      this.load(id, cpuOnly, signal, assets),
+    ).catch(() => {
+      if (this.generation === id) {
+        this.generation++
+        this.status = 'fallback'
+      }
     })
     return this.pending
   }
 
-  private async load(id: number, cpuOnly: boolean) {
-    const { FilesetResolver, PoseLandmarker } = await import('@mediapipe/tasks-vision')
-    const base = import.meta.env.BASE_URL + 'models/'
+  private async load(id: number, cpuOnly: boolean, signal: AbortSignal, assets?: PoseAssets) {
     const worker = typeof document === 'undefined' && typeof self !== 'undefined'
-    for (const { wasm, model } of [{ wasm: base + 'wasm', model: base + 'pose_landmarker_lite.task' }]) {
-      if (id !== this.generation) return
-      const files = await FilesetResolver.forVisionTasks(wasm, worker).catch(() => null)
-      if (!files) continue
+    const [{ PoseLandmarker }, files] = await Promise.all([
+      import('@mediapipe/tasks-vision'),
+      assets ?? loadPoseAssets(worker, signal, () => {}),
+    ])
+    checkAbort(signal)
+    const modelAssetBuffer = new Uint8Array(await files.model.arrayBuffer())
+    checkAbort(signal)
+    // Use the verified local copies, including for a CPU retry. Letting the
+    // runtime fetch URLs again would lose both progress and cancellation.
+    const wasmLoaderPath = URL.createObjectURL(files.loader)
+    const wasmBinaryPath = URL.createObjectURL(files.wasm)
+    const release = () => {
+      URL.revokeObjectURL(wasmLoaderPath)
+      URL.revokeObjectURL(wasmBinaryPath)
+    }
+    signal.addEventListener('abort', release, { once: true })
+    try {
       for (const delegate of worker || cpuOnly ? (['CPU'] as const) : (['GPU', 'CPU'] as const)) {
-        if (id !== this.generation) return
+        checkAbort(signal)
         try {
-          const detector = await PoseLandmarker.createFromOptions(files, {
-            baseOptions: { modelAssetPath: model, delegate },
-            runningMode: 'VIDEO',
-            minPoseDetectionConfidence: 0.33,
-            minTrackingConfidence: 0.4,
-            minPosePresenceConfidence: 0.35,
-            numPoses: 1,
-            outputSegmentationMasks: false,
-          })
-          if (id !== this.generation) detector.close()
+          const detector = await PoseLandmarker.createFromOptions(
+            { wasmLoaderPath, wasmBinaryPath },
+            {
+              baseOptions: { modelAssetBuffer, delegate },
+              runningMode: 'VIDEO',
+              minPoseDetectionConfidence: 0.33,
+              minTrackingConfidence: 0.4,
+              minPosePresenceConfidence: 0.35,
+              numPoses: 1,
+              outputSegmentationMasks: false,
+            },
+          )
+          if (id !== this.generation || signal.aborted) detector.close()
           else {
             this.detector = detector
             this.status = 'ready'
@@ -129,8 +139,11 @@ export class RealtimePoseEngine {
           /* Retry CPU if GPU initialization failed. */
         }
       }
+      if (id === this.generation) this.status = 'fallback'
+    } finally {
+      signal.removeEventListener('abort', release)
+      release()
     }
-    if (id === this.generation) this.status = 'fallback'
   }
 
   detectForVideo(
@@ -151,6 +164,8 @@ export class RealtimePoseEngine {
 
   dispose() {
     this.generation++
+    this.setup?.abort()
+    this.setup = undefined
     try {
       this.detector?.close()
     } catch {

@@ -78,6 +78,7 @@ export function Home({
       </div>
       <footer>
         <MobileShareBanner />
+        <small>Rallyscope 3.1.1</small>
       </footer>
     </main>
   )

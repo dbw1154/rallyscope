@@ -5,9 +5,10 @@ self.onmessage = async ({ data }) => {
     const scan = await scanMedia(
       data.file,
       data.cal,
-      (progress, stage) => self.postMessage({ progress, stage }),
+      (progress, stage, detail) => self.postMessage({ progress, stage, detail }),
       new AbortController().signal,
       data.force,
+      data.assets,
     )
     self.postMessage({ scan })
   } catch (error) {

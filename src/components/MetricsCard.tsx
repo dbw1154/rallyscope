@@ -153,9 +153,10 @@ export const MetricsCard = memo(function MetricsCard({
   shot,
   free,
   demo,
+  basic,
   time,
   onSeek,
-}: Playhead & { shot: ShotRecord; free: boolean; demo: boolean }) {
+}: Playhead & { shot: ShotRecord; free: boolean; demo: boolean; basic?: boolean }) {
   const m = shot.metrics
   const physical = Number.isFinite(m.exitSpeedKmh)
   const flight = shot.landingTime === undefined ? NaN : shot.landingTime - shot.contactTime
@@ -179,9 +180,18 @@ export const MetricsCard = memo(function MetricsCard({
           <span>{numberOf(shot)}</span>
           {hand(shot)}
         </h2>
-        <span className="subtle">{demo ? '演示数据' : physical ? '单视角估算' : '动作分析'}</span>
+        <span className="subtle">
+          {demo ? '演示数据' : basic ? '快速复盘' : physical ? '单视角估算' : '动作分析'}
+        </span>
       </div>
-      {physical ? (
+      {basic ? (
+        <MetricGrid
+          items={[
+            [shot.contactSource === 'manual' ? '标记时刻' : '疑似触球', clock(shot.contactTime), ''],
+            ['跟踪球点', observed, '帧'],
+          ]}
+        />
+      ) : physical ? (
         <MetricGrid
           items={[
             ['出球速度', fmt(m.exitSpeedKmh), 'km/h'],
@@ -213,11 +223,13 @@ export const MetricsCard = memo(function MetricsCard({
       <p>
         {demo
           ? '演示数据，仅用于体验。'
-          : free
-            ? '仅跟踪画面内的球和动作。跟拍或场线不全时，无法可靠估算球速和落点。'
-            : physical
-              ? source + (m.flight ? ' · 可拖动弧线回看' : ' · 高度依据不足')
-              : source + '。需要看清脚下位置和第一次落地，才能估速。'}
+          : basic
+            ? '拖动时间轴查看原片。点「校正」可以改时间、删除误判或补拍。'
+            : free
+              ? '仅跟踪画面内的球和动作。跟拍或场线不全时，无法可靠估算球速和落点。'
+              : physical
+                ? source + (m.flight ? ' · 可拖动弧线回看' : ' · 高度依据不足')
+                : source + '。需要看清脚下位置和第一次落地，才能估速。'}
       </p>
     </div>
   )

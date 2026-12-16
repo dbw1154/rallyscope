@@ -1,23 +1,32 @@
-import { checkAbort } from './abort'
+import { checkAbort, withIdleLimit } from './abort'
+import { loadPoseAssets, simdSupported, type PoseAssets } from './modelAssets'
 import type { AnalysisSession, CourtCalibration, Point2D, PoseLandmark } from '../types/analysis'
 import { DEFAULT_COURT_CALIBRATION } from './homography'
 import { Scanner, type Progress, type Scan, type ScanFrame } from './scan'
-import { nativePeaks } from './sound'
+import { nativePeaks, optionalSound } from './sound'
 import { makeSession } from './timeline'
 export { makeSession, poseAt, phaseAt, revise, indexAt } from './timeline'
 export type { Contact } from './timeline'
 export type { Scan } from './scan'
 
-function inWorker(file: Blob, cal: CourtCalibration, force: boolean, report: Progress, signal: AbortSignal) {
+function inWorker(
+  file: Blob,
+  cal: CourtCalibration,
+  force: boolean,
+  report: Progress,
+  signal: AbortSignal,
+  assets: PoseAssets | null,
+) {
   return new Promise<Scan>((resolve, reject) => {
     checkAbort(signal)
     const worker = new Worker(new URL('./scan.worker.ts', import.meta.url), { type: 'module' })
     let timeout: number
     const reset = () => {
       clearTimeout(timeout)
-      timeout = window.setTimeout(() => fail(Error('读取超时，请重新选择本地文件。')), 65000)
+      timeout = window.setTimeout(() => fail(new DOMException('后台解码超时', 'TimeoutError')), 13000)
     }
     const end = () => {
+      worker.onmessage = worker.onerror = worker.onmessageerror = null
       worker.terminate()
       clearTimeout(timeout)
       signal.removeEventListener('abort', abort)
@@ -33,7 +42,7 @@ function inWorker(file: Blob, cal: CourtCalibration, force: boolean, report: Pro
       else if (data.scan) {
         end()
         resolve(data.scan)
-      } else report(data.progress, data.stage)
+      } else report(data.progress, data.stage, data.detail)
     }
     worker.onerror = (e) => {
       e.preventDefault()
@@ -43,7 +52,7 @@ function inWorker(file: Blob, cal: CourtCalibration, force: boolean, report: Pro
     signal.addEventListener('abort', abort, { once: true })
     reset()
     try {
-      worker.postMessage({ file, cal, force })
+      worker.postMessage({ file, cal, force, assets })
     } catch (e) {
       fail(e)
     }
@@ -142,7 +151,7 @@ function samplePlayback(
           }
           if (t - update > 0.18) {
             update = t
-            report(0.04 + (0.92 * t) / duration, '本机连续解码 · ' + Math.floor(t) + ' 秒')
+            report(0.15 + (0.81 * t) / duration, '本机连续解码 · ' + Math.floor(t) + ' 秒')
           }
         }
         guard()
@@ -169,6 +178,7 @@ async function nativeScan(
   cal: CourtCalibration,
   report: Progress,
   signal: AbortSignal,
+  assets: PoseAssets | null,
 ) {
   const { duration, currentTime, playbackRate, paused, videoWidth: width, videoHeight: height } = video
   if (!Number.isFinite(duration) || duration <= 0) throw Error('无法读取时长，请选择一个完整视频。')
@@ -177,10 +187,18 @@ async function nativeScan(
   const scanner = new Scanner(width, height, cal, 15, 928)
   const frames: ScanFrame[] = []
   video.pause()
+  const stop = () => scanner.pose.dispose()
+  signal.addEventListener('abort', stop, { once: true })
   try {
-    report(0.02, '准备本机动作识别')
-    const [sounds] = await Promise.all([nativePeaks(file, duration, signal), scanner.pose.init(true)])
     checkAbort(signal)
+    report(0.11, assets ? '启动本机动作识别' : '准备快速复盘', assets ? undefined : 'basic')
+    const [cues] = await Promise.all([
+      optionalSound(signal, (child) => nativePeaks(file, duration, child)),
+      assets ? scanner.pose.init(true, assets) : undefined,
+    ])
+    const sounds = cues ?? []
+    checkAbort(signal)
+    report(0.14, '读取首帧', cues ? undefined : 'silent')
     await seek(video, 0, signal)
     const { ctx } = scanner
     ctx.drawImage(video, 0, 0, ctx.canvas.width, ctx.canvas.height)
@@ -197,7 +215,7 @@ async function nativeScan(
         const { ctx } = scanner
         ctx.drawImage(video, 0, 0, ctx.canvas.width, ctx.canvas.height)
         frames.push(scanner.read(t))
-        if (i % 4 === 0) report(0.04 + (0.92 * i) / count, '兼容采样 · ' + Math.floor(t) + ' 秒')
+        if (i % 4 === 0) report(0.15 + (0.81 * i) / count, '兼容采样 · ' + Math.floor(t) + ' 秒')
       }
     return {
       duration,
@@ -205,7 +223,7 @@ async function nativeScan(
       height,
       frames,
       sounds,
-      model: scanner.pose.status,
+      model: assets ? scanner.pose.status : 'basic',
       sourceFps:
         complete && played > duration * 10 && played < duration * 240
           ? Math.round(played / duration)
@@ -214,6 +232,7 @@ async function nativeScan(
       elapsedMs: performance.now() - start,
     }
   } finally {
+    signal.removeEventListener('abort', stop)
     scanner.pose.dispose()
     video.playbackRate = playbackRate
     if (video.readyState >= 1) video.currentTime = currentTime
@@ -229,24 +248,92 @@ export async function analyzeFile(
   report: Progress,
   signal: AbortSignal,
   source: 'upload' | 'live' = 'upload',
+  skipModel?: AbortSignal,
 ) {
   report(0, '读取视频')
-  let scan: Scan
-  try {
-    scan = await inWorker(file, cal, convert, report, signal)
-    if (scan.model !== 'ready' && !scan.playable) throw Error('后台姿态模型未就绪')
-  } catch (e) {
+  // Download outside the nested workers. A failed or skipped resource is
+  // terminal for this run, so the fallback decoder won't try it all over again.
+  let basic = false
+  const prepare = async (worker: boolean) => {
     checkAbort(signal)
-    report(0.01, '切换本机兼容模式')
+    if (basic || skipModel?.aborted) return null
+    const group = new AbortController()
+    const cancel = () => group.abort()
+    signal.addEventListener('abort', cancel, { once: true })
+    skipModel?.addEventListener('abort', cancel, { once: true })
+    let last = -Infinity
     try {
-      const { scanMedia } = await import('./decode')
-      scan = await scanMedia(file, cal, report, signal, convert)
-    } catch (retry) {
+      return await loadPoseAssets(worker, group.signal, (n, total) => {
+        if (group.signal.aborted) return
+        const now = performance.now()
+        if (now - last < 120 && n < total) return
+        last = now
+        report(0.09 * (n / total), '载入动作模型', { loaded: n, total })
+      })
+    } catch {
       checkAbort(signal)
-      if (convert || !video.videoWidth) throw retry instanceof Error ? retry : e
-      scan = await nativeScan(file, video, cal, report, signal)
+      basic = true
+      report(0.09, skipModel?.aborted ? '切换快速复盘' : '模型暂不可用，切换快速复盘', 'basic')
+      return null
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      skipModel?.removeEventListener('abort', cancel)
     }
   }
+  const player = !convert && !!video.videoWidth
+  const nativeOnly = player && typeof VideoDecoder === 'undefined'
+  const run = async (): Promise<Scan> => {
+    let preferPlayer = nativeOnly
+    if (
+      !nativeOnly &&
+      typeof Worker === 'function' &&
+      typeof OffscreenCanvas === 'function' &&
+      simdSupported()
+    ) {
+      const assets = await prepare(true)
+      try {
+        report(0.1, assets ? '打开后台解码器' : '准备快速复盘')
+        return await inWorker(file, cal, convert, report, signal, assets)
+      } catch (e) {
+        checkAbort(signal)
+        preferPlayer = player && e instanceof Error && e.name === 'TimeoutError'
+        report(0.1, '切换本机兼容模式')
+      }
+    }
+    const assets = await prepare(false)
+    checkAbort(signal)
+    if (!preferPlayer) {
+      try {
+        report(0.1, '打开本机解码器')
+        return await withIdleLimit(
+          signal,
+          13000,
+          async (child, advance) => {
+            const { scanMedia } = await import('./decode')
+            checkAbort(child)
+            return scanMedia(
+              file,
+              cal,
+              (n, stage, detail) => {
+                if (child.aborted) return
+                advance()
+                report(n, stage, detail)
+              },
+              child,
+              convert,
+              assets,
+            )
+          },
+          '视频解码没有响应，请重试或换用 H.264 MP4。',
+        )
+      } catch (e) {
+        checkAbort(signal)
+        if (!player) throw e
+      }
+    }
+    return nativeScan(file, video, cal, report, signal, assets)
+  }
+  const scan = await run()
   checkAbort(signal)
   report(0.98, '核对触球时刻与第一落点')
   await new Promise((resolve) => setTimeout(resolve, 0))

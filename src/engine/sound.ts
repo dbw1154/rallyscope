@@ -1,5 +1,19 @@
-import { checkAbort } from './abort'
+import { checkAbort, withIdleLimit } from './abort'
 import type { Sound } from './scan'
+
+// Undefined means the audio path failed. An empty list can also mean a
+// perfectly decodable recording with no usable impulses.
+export async function optionalSound(
+  signal: AbortSignal,
+  read: (child: AbortSignal) => Promise<Sound[]>,
+): Promise<Sound[] | undefined> {
+  try {
+    return await withIdleLimit(signal, 4000, read)
+  } catch {
+    checkAbort(signal)
+    return undefined
+  }
+}
 
 export function soundPeaks(bins: Float32Array): Sound[] {
   const peaks: Sound[] = []
@@ -26,7 +40,9 @@ export async function nativePeaks(file: Blob, duration: number, signal: AbortSig
   if (file.size > 96 * 1024 * 1024 || duration > 300 || typeof OfflineAudioContext === 'undefined') return []
   try {
     const context = new OfflineAudioContext(1, 1, 24000)
-    const audio = await context.decodeAudioData(await file.arrayBuffer())
+    const bytes = await file.arrayBuffer()
+    checkAbort(signal)
+    const audio = await context.decodeAudioData(bytes)
     checkAbort(signal)
     const samples = audio.getChannelData(0)
     const bins = new Float32Array(Math.ceil(duration * 100) + 1)

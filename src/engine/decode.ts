@@ -1,5 +1,6 @@
 import { checkAbort } from './abort'
-import { soundPeaks } from './sound'
+import { optionalSound, soundPeaks } from './sound'
+import type { PoseAssets } from './modelAssets'
 import {
   ALL_FORMATS,
   AudioSampleSink,
@@ -45,6 +46,7 @@ async function convertMedia(
   report: Progress,
   signal: AbortSignal,
   process: (s: VideoSample) => Promise<VideoSample>,
+  silent: boolean,
 ) {
   try {
     const w = await track.getDisplayWidth(),
@@ -71,11 +73,11 @@ async function convertMedia(
         process,
         allowTransformationMetadata: false,
       },
-      audio: avc ? {} : { codec: 'opus' },
+      audio: silent ? { discard: true } : avc ? {} : { codec: 'opus' },
     })
     if (!conversion.isValid || !conversion.utilizedTracks.includes(track))
       throw Error('设备无法生成兼容视频，请使用 H.264 MP4。')
-    report(0.05, '正在本机准备兼容回放')
+    report(0.14, '正在本机准备兼容回放')
     const cancel = () => {
       void conversion.cancel().catch(() => {})
     }
@@ -90,6 +92,20 @@ async function convertMedia(
     return new Blob([output.target.buffer!], { type: avc ? 'video/mp4' : 'video/webm' })
   } finally {
     input.dispose()
+  }
+}
+
+// Isolate the optional decoder. Disposing it on timeout must never close
+// the video source or leave a blocked audio iterator on the video input.
+async function audioCues(file: Blob, duration: number, offset: number, signal: AbortSignal) {
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS })
+  const close = () => input.dispose()
+  signal.addEventListener('abort', close, { once: true })
+  try {
+    return await readSound(input, duration, offset, signal)
+  } finally {
+    signal.removeEventListener('abort', close)
+    close()
   }
 }
 
@@ -151,36 +167,53 @@ export async function scanMedia(
   report: Progress,
   signal: AbortSignal,
   convert = false,
+  assets: PoseAssets | null = null,
 ): Promise<Scan> {
   const start = performance.now()
+  checkAbort(signal)
   const { input, track, decoder } = await openMedia(file, convert)
-  const [width, height, duration, offset] = await Promise.all([
-    track.getDisplayWidth(),
-    track.getDisplayHeight(),
-    track.computeDuration(),
-    input.getFirstTimestamp().then((t) => Math.max(0, t)),
-  ]).catch((e) => {
-    input.dispose()
-    throw e
-  })
-  if (!width || !height || !Number.isFinite(duration) || duration <= 0) {
-    input.dispose()
-    throw Error('视频时长或分辨率无效。')
-  }
-  const scanner = new Scanner(width, height, cal, duration > 300 ? 10 : 15)
+  let pipeline: Scanner | undefined
   let client: Awaited<ReturnType<typeof poseClient>>
+  const dispose = () => {
+    client?.close()
+    pipeline?.pose.dispose()
+    input.dispose()
+  }
+  signal.addEventListener('abort', dispose, { once: true })
   try {
-    report(0.01, '准备动作模型与音轨')
-    const [sounds] = await Promise.all([
-      readSound(input, duration, offset, signal).catch(() => []),
-      poseClient().then(async (c) => {
-        client = c
-        if (!c) await scanner.pose.init()
-      }),
+    checkAbort(signal)
+    const [width, height, duration, offset] = await Promise.all([
+      track.getDisplayWidth(),
+      track.getDisplayHeight(),
+      track.computeDuration(),
+      input.getFirstTimestamp().then((t) => Math.max(0, t)),
     ])
     checkAbort(signal)
-    if (!client && scanner.pose.status !== 'ready' && typeof document === 'undefined')
+    if (!width || !height || !Number.isFinite(duration) || duration <= 0) {
+      throw Error('视频时长或分辨率无效。')
+    }
+    const scanner = new Scanner(width, height, cal, duration > 300 ? 10 : 15)
+    pipeline = scanner
+    report(0.11, assets ? '启动动作识别' : '准备快速复盘', assets ? undefined : 'basic')
+    const audio = optionalSound(signal, (child) => audioCues(file, duration, offset, child))
+    // Attach handlers immediately so cancellation cannot race initialization.
+    const ready = async () => {
+      if (!assets) return
+      client = await poseClient(false, assets)
+      checkAbort(signal)
+      if (!client) await scanner.pose.init(false, assets)
+    }
+    const [cues] = await Promise.all([
+      audio,
+      ready().then(() => {
+        if (!signal.aborted) report(0.12, '检查触球声音')
+      }),
+    ])
+    const sounds = cues ?? []
+    checkAbort(signal)
+    if (assets && !client && scanner.pose.status !== 'ready' && typeof document === 'undefined')
       throw Error('后台姿态模型未就绪')
+    report(0.13, cues ? '读取视频帧' : '已跳过音轨，按画面分析', cues ? undefined : 'silent')
     const frames: ScanFrame[] = []
     let decoded = 0
     const impacts = sounds.filter((s) => s.strength > 0.99)
@@ -201,8 +234,8 @@ export async function scanMedia(
       if (performance.now() - update > 150) {
         update = performance.now()
         report(
-          0.06 + 0.9 * Math.min(1, t / duration),
-          (convert ? '兼容解码与分析' : '追踪球路与挥拍') +
+          0.15 + 0.81 * Math.min(1, t / duration),
+          (convert ? '兼容解码与分析' : assets ? '追踪球路与挥拍' : '追踪球路') +
             ' · ' +
             Math.floor(t) +
             ' / ' +
@@ -214,7 +247,7 @@ export async function scanMedia(
       return sample
     }
     let playable: Blob | undefined
-    if (convert) playable = await convertMedia(input, track, report, signal, analyze)
+    if (convert) playable = await convertMedia(input, track, report, signal, analyze, cues === undefined)
     else
       for await (const sample of new VideoSampleSink(track).samples()) {
         try {
@@ -234,12 +267,11 @@ export async function scanMedia(
       height,
       decoder,
       playable,
-      model: client ? 'ready' : scanner.pose.status,
+      model: client ? 'ready' : assets ? scanner.pose.status : 'basic',
       elapsedMs: performance.now() - start,
     }
   } finally {
-    client?.close()
-    scanner.pose.dispose()
-    input.dispose()
+    signal.removeEventListener('abort', dispose)
+    dispose()
   }
 }

@@ -907,6 +907,39 @@ body:has(.expanded) {
   display: grid;
   gap: 12px;
 }
+.progress b {
+  color: var(--action);
+  font-size: 0.86rem;
+  white-space: nowrap;
+}
+.scan-meta {
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+  color: var(--secondary);
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.scan-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sheet-content .scan-explain {
+  font-size: 0.8rem;
+  margin-top: -4px;
+}
+.basic-review {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.basic-review > div {
+  flex: 1 1 240px;
+}
+.basic-review h3 {
+  color: var(--action);
+}
 .danger-link {
   --lg-foreground: var(--alert);
 }

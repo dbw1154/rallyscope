@@ -1,8 +1,9 @@
 import { Button, Progress, SegmentedControl } from 'glisse'
-import { checkAbort } from '../engine/abort'
+import { checkAbort, withIdleLimit } from '../engine/abort'
 import { useEffect, useRef, useState } from 'react'
 import { Copy, FileVideo, Film, FolderOpen, ShieldCheck } from 'lucide-react'
 import { analyzeFile, type Scan } from '../engine/videoPipeline'
+import type { ModelRead } from '../engine/scan'
 import { autoCourt } from '../engine/autoCourt'
 import { DEFAULT_COURT_CALIBRATION, projectCourtToImage } from '../engine/homography'
 import type { AnalysisSession, CourtCalibration } from '../types/analysis'
@@ -18,7 +19,19 @@ type Media = {
   convert: boolean
   image: ImageData
 }
-export type Completed = { session: AnalysisSession; scan?: Scan; key?: string }
+export type Completed = { session: AnalysisSession; scan?: Scan; key?: string; retryFile?: Blob }
+
+function Elapsed() {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const start = performance.now()
+    const timer = window.setInterval(() => setSeconds(Math.floor((performance.now() - start) / 1000)), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return <span aria-live="off">已用 {clock(seconds).slice(0, 5)}</span>
+}
+
+const mb = (bytes: number) => (bytes / 1e6).toFixed(1)
 
 async function identify(
   file: Blob,
@@ -77,12 +90,10 @@ function Calibration({
   media,
   cal,
   setCal,
-  disabled,
 }: {
   media: Media
   cal: CourtCalibration
   setCal: (c: CourtCalibration) => void
-  disabled: boolean
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
@@ -130,13 +141,12 @@ function Calibration({
           {cal.corners.map(({ x, y }, i) => (
             <button
               key={i}
-              disabled={disabled}
               className="corner"
               aria-label={['远端左角', '远端右角', '近端右角', '近端左角'][i]}
               style={{ left: x * 100 + '%', top: y * 100 + '%' }}
               onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
               onPointerMove={(e) => {
-                if (disabled || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
                 const r = e.currentTarget.parentElement!.getBoundingClientRect()
                 move(i, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height)
               }}
@@ -183,8 +193,10 @@ export function UploadAnalyzerModal({
   recording,
   previous,
   lefty,
+  retryFile,
 }: {
   lefty?: boolean
+  retryFile?: Blob
   onClose: () => void
   onDemo: () => void
   onDone: (r: Completed) => void
@@ -200,12 +212,16 @@ export function UploadAnalyzerModal({
     input.current.click()
   }
   const controller = useRef<AbortController | null>(null)
+  const skip = useRef<AbortController | null>(null)
   const owned = useRef('')
   const [media, setMedia] = useState<Media>()
   const [cal, setCal] = useState<CourtCalibration>(DEFAULT_COURT_CALIBRATION)
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState('')
   const [progress, setProgress] = useState(0)
+  const [model, setModel] = useState<ModelRead>()
+  const [basic, setBasic] = useState(false)
+  const [silent, setSilent] = useState(false)
   const [copyState, setCopyState] = useState<'pending' | 'done' | 'fallback'>('pending')
   const siteUrl = location.origin + location.pathname
   async function copyAddress() {
@@ -226,8 +242,9 @@ export function UploadAnalyzerModal({
   }
   useEffect(() => {
     if (recording) void pick(recording)
+    else if (retryFile) void pick(retryFile)
     return reset
-  }, [recording])
+  }, [recording, retryFile])
   useEffect(() => {
     setKey(undefined)
     if (!media || !previous.key) return
@@ -250,32 +267,41 @@ export function UploadAnalyzerModal({
     setError('')
     setStage('正在检查画面和编码…')
     setProgress(0)
+    setModel(undefined)
     setForce(compatible)
     setKey(undefined)
     try {
       const url = (owned.current = URL.createObjectURL(f))
       const v = video.current!
-      const next = await identify(f, url, v, abort.signal, compatible)
+      const next = await withIdleLimit(abort.signal, 25000, (signal) =>
+        identify(f, url, v, signal, compatible),
+      )
       checkAbort(abort.signal)
       const court = autoCourt(next.image)
-      setCal({
-        ...(court ?? DEFAULT_COURT_CALIBRATION),
-        mode: court ? 'baseline' : 'free',
-        handedness: lefty && f === recording ? 'left' : 'right',
-      })
+      setCal(
+        f === retryFile
+          ? previous.session.courtCalibration
+          : {
+              ...(court ?? DEFAULT_COURT_CALIBRATION),
+              mode: court ? 'baseline' : 'free',
+              handedness: lefty && f === recording ? 'left' : 'right',
+            },
+      )
       setMedia(next)
       setStage('')
     } catch (e) {
       if (!abort.signal.aborted) {
         setStage('')
         setError(
-          !f.size
-            ? '文件是空的，请先下载完整视频。'
-            : e instanceof Error && e.message.startsWith('没有视频轨道')
-              ? e.message
-              : typeof VideoDecoder === 'undefined' && video.current?.error?.code === 4
-                ? '当前浏览器无法解码这段视频。请确认原片已下载到本机，再用系统浏览器或桌面版 Edge 打开本页。'
-                : '未能读取画面。请先将原片下载到本机，换系统浏览器重试，或导出为 H.264 MP4。',
+          e instanceof Error && e.name === 'TimeoutError'
+            ? '浏览器读取画面超时，请确认原片已下载到本机，或换系统浏览器重试。'
+            : !f.size
+              ? '文件是空的，请先下载完整视频。'
+              : e instanceof Error && e.message.startsWith('没有视频轨道')
+                ? e.message
+                : typeof VideoDecoder === 'undefined' && video.current?.error?.code === 4
+                  ? '当前浏览器无法解码这段视频。请确认原片已下载到本机，再用系统浏览器或桌面版 Edge 打开本页。'
+                  : '未能读取画面。请先将原片下载到本机，换系统浏览器重试，或导出为 H.264 MP4。',
         )
       }
     }
@@ -284,6 +310,7 @@ export function UploadAnalyzerModal({
     controller.current?.abort()
     setBusy(false)
     setStage('')
+    setModel(undefined)
     setProgress(0)
   }
   const cached = !force && !!key && key === previous.key && !!previous.scan
@@ -291,7 +318,12 @@ export function UploadAnalyzerModal({
     if (!media || !valid(cal) || busy) return
     const abort = new AbortController()
     controller.current = abort
+    const skipModel = new AbortController()
+    skip.current = skipModel
     setBusy(true)
+    setBasic(false)
+    setSilent(false)
+    setModel(undefined)
     setError('')
     setProgress(0)
     let lock: WakeLockSentinel | undefined,
@@ -308,22 +340,34 @@ export function UploadAnalyzerModal({
         onDone(previous)
         return
       }
-      const hash = keyFor(media.file, cal).catch(() => undefined)
+      // A cache key is optional. Never hold a finished analysis at 100%
+      // waiting for a file provider or WebCrypto to settle.
+      let id: string | undefined
+      void keyFor(media.file, cal)
+        .then((value) => {
+          id = value
+        })
+        .catch(() => {})
       const { scan, session } = await analyzeFile(
         media.file,
         video.current!,
         cal,
         media.convert,
-        (n, label) => {
+        (n, label, detail) => {
           if (!abort.signal.aborted) {
             setStage(label)
+            setModel(typeof detail === 'object' ? detail : undefined)
+            if (detail === 'basic') setBasic(true)
+            if (detail === 'silent') setSilent(true)
             setProgress(Math.round(clamp(n) * 100))
           }
         },
         abort.signal,
-        media.file === recording ? 'live' : 'upload',
+        media.file === recording || (media.file === retryFile && previous.session.sourceType === 'live')
+          ? 'live'
+          : 'upload',
+        skipModel.signal,
       )
-      const id = await hash
       checkAbort(abort.signal)
       if (scan.playable) {
         URL.revokeObjectURL(owned.current)
@@ -332,7 +376,8 @@ export function UploadAnalyzerModal({
       }
       session.videoUrl = owned.current
       owned.current = ''
-      onDone({ session, scan, key: id })
+      const full = scan.model === 'ready'
+      onDone({ session, scan, key: full ? id : undefined, retryFile: full ? undefined : media.file })
     } catch (e) {
       if (abort.signal.aborted) return
       setError(
@@ -350,7 +395,7 @@ export function UploadAnalyzerModal({
   const change = (mode: CourtCalibration['mode']) => setCal({ ...cal, mode })
   return (
     <Sheet
-      title={recording ? '录制复盘' : '导入视频'}
+      title={busy ? (basic ? '快速复盘' : '正在分析') : recording ? '录制复盘' : '导入视频'}
       onClose={() => {
         if (busy) cancel()
         else onClose()
@@ -415,73 +460,105 @@ export function UploadAnalyzerModal({
           </Button>
         </>
       )}
-      {media && (
+      {media && !busy && (
         <>
           <div className="row">
             <span>
               {media.width} × {media.height} · {clock(media.duration)}
             </span>
-            <Button icon={<FolderOpen />} disabled={busy} onClick={() => choose()}>
+            <Button icon={<FolderOpen />} onClick={() => choose()}>
               重新选择
             </Button>
           </div>
-          <Calibration media={media} cal={cal} setCal={setCal} disabled={busy} />
-          {!busy && (
-            <>
-              <SegmentedControl
-                aria-label="拍摄机位"
-                className="wide"
-                items={[
-                  { label: '固定全场', value: 'baseline' },
-                  { label: '自由机位', value: 'free' },
-                ]}
-                value={cal.mode}
-                onValueChange={(v) => change(v === 'free' ? 'free' : 'baseline')}
-              />
-              <p>
-                {cal.mode === 'free'
-                  ? '适合竖屏、侧拍和移动镜头。分析挥拍和可见球路，跳过场地距离与球速。'
-                  : (cal.auto ? '已初步识别场线。' : '') +
-                    '拖动四角对齐单打边线与底线，1、2 在对面，3、4 在近侧。'}
-              </p>
-              <div className="row">
-                <span>持拍手</span>
-                <SegmentedControl
-                  aria-label="持拍手"
-                  items={[
-                    { label: '右手', value: 'right' },
-                    { label: '左手', value: 'left' },
-                  ]}
-                  value={cal.handedness}
-                  onValueChange={(v) => setCal({ ...cal, handedness: v === 'right' ? 'right' : 'left' })}
-                />
-              </div>
-              {!valid(cal) && <p role="alert">请调整四角，边线不能交叉或重叠。</p>}
-              {media.convert ? (
-                <p>本机将同时生成兼容回放，原片不变。</p>
-              ) : (
-                <details>
-                  <summary>画面黑屏或无法播放？</summary>
-                  <Button size="md" onClick={() => pick(media.file, !force)}>
-                    改用兼容解码
-                  </Button>
-                </details>
-              )}
-              <Button variant="filled" className="wide" disabled={!valid(cal)} onClick={start}>
-                {cached ? '打开已有复盘' : '开始分析'}
-              </Button>
-            </>
+          <Calibration media={media} cal={cal} setCal={setCal} />
+          {media.file === retryFile && (
+            <p>已保留原片和机位设置。重新分析完成后，会替换当前复盘和手动校正。</p>
           )}
+          <SegmentedControl
+            aria-label="拍摄机位"
+            className="wide"
+            items={[
+              { label: '固定全场', value: 'baseline' },
+              { label: '自由机位', value: 'free' },
+            ]}
+            value={cal.mode}
+            onValueChange={(v) => change(v === 'free' ? 'free' : 'baseline')}
+          />
+          <p>
+            {cal.mode === 'free'
+              ? '适合竖屏、侧拍和移动镜头。分析挥拍和可见球路，跳过场地距离与球速。'
+              : (cal.auto ? '已初步识别场线。' : '') +
+                '拖动四角对齐单打边线与底线，1、2 在对面，3、4 在近侧。'}
+          </p>
+          <div className="row">
+            <span>持拍手</span>
+            <SegmentedControl
+              aria-label="持拍手"
+              items={[
+                { label: '右手', value: 'right' },
+                { label: '左手', value: 'left' },
+              ]}
+              value={cal.handedness}
+              onValueChange={(v) => setCal({ ...cal, handedness: v === 'right' ? 'right' : 'left' })}
+            />
+          </div>
+          {!valid(cal) && <p role="alert">请调整四角，边线不能交叉或重叠。</p>}
+          {media.convert ? (
+            <p>本机将同时生成兼容回放，原片不变。</p>
+          ) : (
+            <details>
+              <summary>画面黑屏或无法播放？</summary>
+              <Button size="md" onClick={() => pick(media.file, !force)}>
+                改用兼容解码
+              </Button>
+            </details>
+          )}
+          <Button variant="filled" className="wide" disabled={!valid(cal)} onClick={start}>
+            {cached ? '打开已有复盘' : '开始分析'}
+          </Button>
         </>
       )}
       {stage && (
         <div className="progress" role="status">
+          {busy && media && (
+            <div className="row scan-meta">
+              <span>
+                <FileVideo />
+                {media.width} × {media.height} · {clock(media.duration)}
+              </span>
+              <Elapsed />
+            </div>
+          )}
           <div className="row">
-            <span>{stage}</span>
-            {busy && <b>{progress}%</b>}
+            <strong>{stage}</strong>
+            {busy && <b>{model ? mb(model.loaded) + ' / ' + mb(model.total) + ' MB' : progress + '%'}</b>}
           </div>
-          <Progress aria-label="处理进度" value={busy ? progress : undefined} max={100} />
-          <p>请保持页面在前台。首次使用需加载动作模型。</p>
+          <Progress
+            aria-label={model ? '模型加载进度' : '处理进度'}
+            value={model ? (100 * model.loaded) / model.total : busy ? progress : undefined}
+            max={100}
+          />
+          {model ? (
+            <>
+              <p>首次加载需要联网。若模型文件连续 8 秒没有新数据，将自动转为快速复盘。</p>
+              <Button variant="filled" className="wide" onClick={() => skip.current?.abort()}>
+                先用快速复盘
+              </Button>
+              <p className="scan-explain">快速复盘用击球声和球路分拍，不含骨架。稍后可用原片重试。</p>
+            </>
+          ) : (
+            <p>
+              {!busy
+                ? '正在本机读取首帧。'
+                : basic
+                  ? '按声音和可见球路查找击球。稍后可以重试动作识别。'
+                  : silent
+                    ? '音轨未响应，已改用画面分析。请保持页面在前台。'
+                    : stage === '检查触球声音'
+                      ? '音轨只辅助判断击球时间，超时将自动跳过。'
+                      : '视频只在本机处理，请保持页面在前台。'}
+            </p>
+          )}
           <Button className="wide" onClick={cancel}>
             {busy ? '取消分析' : '取消读取'}
           </Button>

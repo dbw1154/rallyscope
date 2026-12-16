@@ -15,23 +15,30 @@ const shell = [
   basePath + 'practice.svg',
   ...self.offlineAssets.map((asset) => basePath + asset),
 ]
-// Probe SIMD once so an incompatible 10 MB runtime never competes
-// with the model download on a phone's first visit.
-const simd =
-  typeof WebAssembly !== 'undefined' &&
-  WebAssembly.validate(
-    new Uint8Array([
-      0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253,
-      98, 11,
-    ]),
-  )
-const runtimes = simd
-  ? ['vision_wasm_module_internal', 'vision_wasm_internal']
-  : ['vision_wasm_nosimd_internal']
-const models = [
-  basePath + 'models/pose_landmarker_lite.task',
-  ...runtimes.flatMap((name) => ['js', 'wasm'].map((ext) => basePath + 'models/wasm/' + name + '.' + ext)),
-]
+// The page streams and verifies just one runtime. Keep verified model files
+// across UI upgrades and never make installation depend on a large download.
+const modelCache = 'rallyscope-pose-v1'
+
+async function retire(name) {
+  if (name.startsWith(prefix + 'v3-')) {
+    // Versions up to 3.1 kept binaries in the app-shell cache. Reuse these
+    // on upgrade. The page checks the build digest again before execution.
+    try {
+      const old = await caches.open(name)
+      const assets = await caches.open(modelCache)
+      for (const request of await old.keys()) {
+        const url = new URL(request.url)
+        if (url.origin !== self.location.origin || !url.pathname.startsWith(basePath + 'models/')) continue
+        if (await assets.match(request, { ignoreVary: true })) continue
+        const hit = await old.match(request, { ignoreVary: true })
+        if (hit) await assets.put(request, hit)
+      }
+    } catch {
+      // A full cache must not prevent an app update.
+    }
+  }
+  await caches.delete(name)
+}
 
 function isHtml(response) {
   return response.headers.get('content-type')?.includes('text/html')
@@ -56,8 +63,6 @@ self.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(cacheName)
       await cache.addAll(shell.map((path) => new Request(path, { cache: 'reload' })))
-      // Missing optional binaries must not prevent the demo or motion fallback.
-      await Promise.allSettled(models.map((path) => staticAsset(cache, path)))
       await self.skipWaiting()
     })(),
   )
@@ -66,11 +71,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
+      await self.clients.claim()
       const keys = await caches.keys()
       await Promise.all(
-        keys.filter((key) => key.startsWith(prefix) && key !== cacheName).map((key) => caches.delete(key)),
+        keys.filter((key) => key.startsWith(prefix) && key !== cacheName && key !== modelCache).map(retire),
       )
-      await self.clients.claim()
     })(),
   )
 })
@@ -94,6 +99,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET' || url.origin !== self.location.origin || request.headers.has('range')) return
   if (!url.pathname.startsWith(basePath)) return
   const relPath = url.pathname.slice(basePath.length)
+  // Let the caller abort a stalled transfer and consume real download progress.
+  if (relPath.startsWith('models/')) return
   const navigation = request.mode === 'navigate' && !/^(assets|models)\//.test(relPath)
   if (
     !navigation &&

@@ -1,10 +1,12 @@
 import type { PoseLandmark } from '../types/analysis'
+import { simdSupported, type PoseAssets } from './modelAssets'
 
-export async function poseClient(live = false) {
+export async function poseClient(live = false, assets?: PoseAssets) {
   if (
     (!live && typeof document !== 'undefined') ||
     typeof OffscreenCanvas === 'undefined' ||
     typeof Worker === 'undefined' ||
+    !simdSupported() ||
     navigator.hardwareConcurrency < 4
   )
     return
@@ -17,7 +19,7 @@ export async function poseClient(live = false) {
   const close = () => worker.terminate()
   function detect(image?: ImageData, t?: number) {
     return new Promise<PoseLandmark[] | null>((resolve, reject) => {
-      const timer = setTimeout(fail, image ? 10000 : 38000)
+      const timer = setTimeout(fail, image ? 7500 : assets ? 9500 : 38000)
       function fail() {
         clearTimeout(timer)
         reject(Error('后台动作识别已中断'))
@@ -33,7 +35,7 @@ export async function poseClient(live = false) {
       }
       worker.onmessageerror = fail
       try {
-        worker.postMessage({ image, t }, image ? [image.data.buffer] : [])
+        worker.postMessage(image ? { image, t } : { assets }, image ? [image.data.buffer] : [])
       } catch {
         fail()
       }

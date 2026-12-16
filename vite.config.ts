@@ -1,11 +1,28 @@
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import basicSsl from '@vitejs/plugin-basic-ssl'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig } from 'vite'
 
+// GitHub Pages compresses the response, so Content-Length is not the
+// number of bytes a browser's ReadableStream will actually yield.
+const modelFiles = [
+  'pose_landmarker_lite.task',
+  ...['internal', 'module_internal', 'nosimd_internal'].flatMap((name) =>
+    ['js', 'wasm'].map((ext) => 'wasm/vision_wasm_' + name + '.' + ext),
+  ),
+]
+const modelInfo = Object.fromEntries(
+  modelFiles.map((path) => {
+    const bytes = readFileSync('public/models/' + path)
+    return [path, { size: bytes.length, digest: createHash('sha256').update(bytes).digest('hex') }]
+  }),
+)
+
 export default defineConfig(({ mode }) => ({
   base: process.env.VITE_BASE_PATH || '/',
+  define: { __POSE_FILES__: JSON.stringify(modelInfo) },
   worker: { format: 'es' },
   // Offline reviews are complete HTML documents with embedded private video.
   // Restrict dependency discovery to the actual app entry.

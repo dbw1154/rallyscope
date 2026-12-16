@@ -5,7 +5,7 @@ const ctx = input.getContext('2d', { alpha: false, willReadFrequently: true })!
 self.onmessage = async ({ data }) => {
   try {
     if (!data.image) {
-      await pose.init()
+      await pose.init(true, data.assets)
       self.postMessage({ ready: pose.status === 'ready' })
       return
     }

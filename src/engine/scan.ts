@@ -25,7 +25,8 @@ export type Scan = {
   playable?: Blob
   elapsedMs: number
 }
-export type Progress = (fraction: number, label: string) => void
+export type ModelRead = { loaded: number; total: number }
+export type Progress = (fraction: number, label: string, detail?: ModelRead | 'basic' | 'silent') => void
 export type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
 export function surface(width: number, height: number): Context {
