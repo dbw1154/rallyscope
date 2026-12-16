@@ -41,6 +41,7 @@ export function paintPath(
   color: string,
   time: number,
   full: boolean,
+  playing: boolean,
 ) {
   const { width: w, height: h } = ctx.canvas
   const unit = Math.max(w, h) / 644
@@ -58,13 +59,8 @@ export function paintPath(
       faint = part === 'rebound'
     const end = points[points.length - 1]
     const lineColor = arrival ? '#d4f4ff' : color
-    const [x, y] = xy(begin),
-      [ex, ey] = xy(end)
+    const [x, y] = xy(begin)
     const width = unit * (arrival ? 2.06 : faint ? 2.14 : 2.96)
-    const gradient = ctx.createLinearGradient(x, y, ex, ey)
-    gradient.addColorStop(0, lineColor + (arrival ? '42' : 'c9'))
-    gradient.addColorStop(0.72, lineColor)
-    gradient.addColorStop(1, lineColor + (faint ? '81' : 'ff'))
     const alpha = arrival ? (elapsed > 0 ? 0.62 : 0.94) : faint ? 0.8 : 1
     ctx.beginPath()
     ctx.moveTo(x, y)
@@ -87,7 +83,18 @@ export function paintPath(
       ctx.setLineDash([6 * unit, 5 * unit])
     }
     ctx.globalAlpha = alpha
-    ctx.strokeStyle = gradient
+    // A newly growing gradient path can stall the first impact on a cold GPU.
+    // Keep the measured and estimated segments identical in both modes.
+    if (playing) {
+      ctx.strokeStyle = lineColor
+    } else {
+      const [ex, ey] = xy(end)
+      const gradient = ctx.createLinearGradient(x, y, ex, ey)
+      gradient.addColorStop(0, lineColor + (arrival ? '42' : 'c9'))
+      gradient.addColorStop(0.72, lineColor)
+      gradient.addColorStop(1, lineColor + (faint ? '81' : 'ff'))
+      ctx.strokeStyle = gradient
+    }
     ctx.lineWidth = estimated ? width * 0.76 : width
     ctx.stroke()
     ctx.setLineDash([])

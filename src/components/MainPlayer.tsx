@@ -179,7 +179,7 @@ export function MainPlayer({
     if (!ctx) return
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
     if (!real) drawDemo(ctx, frame, color)
-    if (show && active) paintPath(ctx, shot, trace, paths, color, time, whole || !playing)
+    if (show && active) paintPath(ctx, shot, trace, paths, color, time, whole || !playing, playing)
   }, [active, shot, time, frame, real, color, show, playing, whole, trace, paths])
   useEffect(() => {
     const sync = () => setExpanded(document.fullscreenElement === root.current)
