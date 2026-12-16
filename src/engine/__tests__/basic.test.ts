@@ -29,16 +29,10 @@ function sample(): Scan {
   }
 }
 
-it('keeps a reviewable low-confidence contact with real sound and ball evidence when the model is unavailable', () => {
-  const session = makeSession(sample(), cal, 'upload')
-  expect(session.shots).toHaveLength(1)
-  const shot = session.shots[0]
-  expect(shot.contactTime).toBe(1)
-  expect(shot.typeUncertain).toBe(true)
-  expect(shot.confidence).toBe('check')
-  expect(shot.trace?.segments.some((s) => s.part === 'outgoing' && s.points.length > 4)).toBe(true)
-  expect(shot.poseFrames).toHaveLength(0)
-  expect(shot.metrics.exitSpeedKmh).toBeNaN()
+it('does not create a partial review from a sound and ball track without the pose model', () => {
+  for (const model of ['basic', 'fallback', 'ready']) {
+    expect(makeSession({ ...sample(), model }, cal, 'upload').shots).toHaveLength(0)
+  }
 })
 
 it('does not invent contacts from audio alone, stationary balls, or an unrelated pose miss', () => {

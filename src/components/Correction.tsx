@@ -14,6 +14,7 @@ export function contactsOf(s: AnalysisSession): Contact[] {
     strength: 1,
     type: !a.typeUncertain ? a.type : undefined,
     guides: a.guides,
+    placed: a.landingSource === 'placed' ? a.landingCourt : undefined,
     manual:
       a.landingSource === 'manual' && a.landingImage && a.landingTime
         ? { image: a.landingImage, time: a.landingTime }
@@ -24,20 +25,28 @@ export function contactsOf(s: AnalysisSession): Contact[] {
 export function Correction({
   session,
   shot,
+  initialLand,
   time,
   onChange,
   onClose,
 }: {
   session: AnalysisSession
   shot?: ShotRecord
+  initialLand?: boolean
   time: number
   onChange: (events: Contact[], t: number) => void
   onClose: () => void
 }) {
   const video = useRef<HTMLVideoElement>(null)
-  const [kind, setKind] = useState<'adjust' | 'add' | 'land' | 'path'>(shot ? 'adjust' : 'add')
+  const [kind, setKind] = useState<'adjust' | 'add' | 'land' | 'path'>(
+    shot ? (initialLand ? 'land' : 'adjust') : 'add',
+  )
   const [point, setPoint] = useState<Point2D>()
-  const [t, setT] = useState(shot?.contactTime ?? time)
+  const [t, setT] = useState(
+    initialLand && shot
+      ? (shot.landingTime ?? Math.min(shot.contactTime + 1, shot.endTime))
+      : (shot?.contactTime ?? time),
+  )
   const [type, setType] = useState(shot?.type ?? 'forehand')
   const landing = kind === 'land'
   const path = kind === 'path'
@@ -70,6 +79,7 @@ export function Correction({
     }
     const event: Contact = {
       guides: kind === 'add' ? undefined : shot?.guides,
+      placed: kind === 'adjust' && shot?.landingSource === 'placed' ? shot.landingCourt : undefined,
       time: landing ? shot!.contactTime : t,
       source: landing ? (shot!.contactSource ?? 'manual') : 'manual',
       strength: 1,

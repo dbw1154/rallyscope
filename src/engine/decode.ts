@@ -166,8 +166,8 @@ export async function scanMedia(
   cal: CourtCalibration,
   report: Progress,
   signal: AbortSignal,
-  convert = false,
-  assets: PoseAssets | null = null,
+  convert: boolean,
+  assets: PoseAssets,
 ): Promise<Scan> {
   const start = performance.now()
   checkAbort(signal)
@@ -194,11 +194,10 @@ export async function scanMedia(
     }
     const scanner = new Scanner(width, height, cal, duration > 300 ? 10 : 15)
     pipeline = scanner
-    report(0.11, assets ? '启动动作识别' : '准备快速复盘', assets ? undefined : 'basic')
+    report(0.11, '启动动作识别')
     const audio = optionalSound(signal, (child) => audioCues(file, duration, offset, child))
     // Attach handlers immediately so cancellation cannot race initialization.
     const ready = async () => {
-      if (!assets) return
       client = await poseClient(false, assets)
       checkAbort(signal)
       if (!client) await scanner.pose.init(false, assets)
@@ -211,8 +210,7 @@ export async function scanMedia(
     ])
     const sounds = cues ?? []
     checkAbort(signal)
-    if (assets && !client && scanner.pose.status !== 'ready' && typeof document === 'undefined')
-      throw Error('后台姿态模型未就绪')
+    if (!client && scanner.pose.status !== 'ready') throw Error('动作识别启动失败，请关闭其他视频后重试。')
     report(0.13, cues ? '读取视频帧' : '已跳过音轨，按画面分析', cues ? undefined : 'silent')
     const frames: ScanFrame[] = []
     let decoded = 0
@@ -235,7 +233,7 @@ export async function scanMedia(
         update = performance.now()
         report(
           0.15 + 0.81 * Math.min(1, t / duration),
-          (convert ? '兼容解码与分析' : assets ? '追踪球路与挥拍' : '追踪球路') +
+          (convert ? '兼容解码与分析' : '追踪球路与挥拍') +
             ' · ' +
             Math.floor(t) +
             ' / ' +
@@ -267,7 +265,7 @@ export async function scanMedia(
       height,
       decoder,
       playable,
-      model: client ? 'ready' : assets ? scanner.pose.status : 'basic',
+      model: client ? 'ready' : scanner.pose.status,
       elapsedMs: performance.now() - start,
     }
   } finally {

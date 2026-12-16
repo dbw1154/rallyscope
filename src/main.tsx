@@ -22,7 +22,13 @@ createRoot(root).render(
   ),
 )
 
-if (!review && import.meta.env.PROD && window.isSecureContext && 'serviceWorker' in navigator) {
+if (
+  !review &&
+  location.protocol !== 'file:' &&
+  import.meta.env.PROD &&
+  window.isSecureContext &&
+  'serviceWorker' in navigator
+) {
   const base = import.meta.env.BASE_URL
   void navigator.serviceWorker
     .register(`${base}sw.js`, { scope: base, updateViaCache: 'none' })

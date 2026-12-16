@@ -9,9 +9,9 @@ import type {
   ShotRecord,
   SwingPhase,
 } from '../types/analysis'
-import { computeSessionSummary, generateShotCoaching } from './coachingEngine'
+import { computeSessionSummary, generateShotCoaching, addTrainingContext } from './coachingEngine'
 import { traceFor } from './trace'
-import { ballOnlyFlight, flightFor, foot, safeGround } from './flight'
+import { flightFor, foot, safeGround } from './flight'
 import { estimateShotMetrics, fitVerticalMotion } from './physics'
 import { extractPlayerBox } from './poseAnalyzer'
 import type { Scan, ScanFrame } from './scan'
@@ -124,6 +124,7 @@ export interface Contact {
   source: 'sound' | 'motion' | 'manual'
   strength: number
   manual?: { image: Point2D; time: number }
+  placed?: Point2D
   guides?: BallPoint[]
   type?: ShotRecord['type']
 }
@@ -166,35 +167,6 @@ export function findContacts(scan: Scan, cal: CourtCalibration) {
     }
   }
   for (const hit of scan.sounds) {
-    if (!poses.length && (scan.model === 'basic' || scan.model === 'fallback')) {
-      if (hit.strength < 1.6) continue
-      const nearby = scan.frames.slice(
-        indexAt(scan.frames, hit.time - 0.45),
-        indexAt(scan.frames, hit.time + 0.56),
-      )
-      if (!nearby.some((f) => Math.abs(f.time - hit.time) < 0.14 && f.motion > 0.002)) continue
-      const { trajectory, approach } = ballOnlyFlight(nearby, hit.time, ratio, cal)
-      const first = trajectory[0]
-      if (trajectory.length < 3 || first.time > hit.time + 0.14) continue
-      const linked = approach.length >= 3
-      if (!linked && (hit.strength < 4 || trajectory.length < 5)) continue
-      const lift = first.y - Math.min(...trajectory.map((p) => p.y))
-      const travel = Math.max(...trajectory.map((p) => Math.hypot((first.x - p.x) * ratio, first.y - p.y)))
-      if (cal.mode === 'free') {
-        // A bright racquet can go out and back in the same short window.
-        // Without an arrival, require the apparent launch to move away.
-        const end = trajectory[trajectory.length - 1]
-        if (!linked && Math.hypot((first.x - end.x) * ratio, first.y - end.y) < travel * 0.6) continue
-        if (travel < 0.065 || (hit.strength < 3 && lift < 0.05) || (trajectory.length === 3 && lift < 0.025))
-          continue
-      } else if (lift < 0.055) continue
-      events.push({
-        time: hit.time,
-        source: 'sound',
-        strength: hit.strength + (approach.length >= 3 ? 2 : 0),
-      })
-      continue
-    }
     const { speed, range, elbow } = energy(hit.time)
     if (elbow < 0.32 && range < 1) continue
     const detected =
@@ -239,7 +211,7 @@ export function estimate(
     spinMaxRpm: NaN,
     netClearanceCm: NaN,
     apexHeightM: NaN,
-    distanceFromBaselineM: Math.abs(shot.landingCourt.y),
+    distanceFromBaselineM: shot.landingSource === 'placed' ? NaN : Math.abs(shot.landingCourt.y),
   }
   if (
     cal.mode === 'free' ||
@@ -267,13 +239,10 @@ export function estimate(
     landingCourt: shot.landingCourt,
     flightDurationSec: flight,
     vertical,
+    projected: shot.landingSource === 'projected',
     shotType: shot.type,
   })
   if (m.exitSpeedKmh > 230 || m.exitSpeedKmh < 12) return missing
-  // These frames do not resolve a rotating ball seam. Never present a
-  // heuristic RPM value from launch speed as an observed spin rate.
-  m.spinMaxRpm = m.spinMinRpm = NaN
-  if (!vertical) m.apexHeightM = m.netClearanceCm = NaN
   return m
 }
 function buildTimeline(frames: ScanFrame[], idx: number) {
@@ -367,11 +336,12 @@ export function makeSession(
     const label =
       String(i + 1).padStart(2, '0') + ' ' + (typeUncertain ? '挥拍' : type === 'forehand' ? '正手' : '反手')
     const area = frames.slice(indexAt(frames, start), indexAt(frames, Math.min(end, t + 1.95) + 0.001))
-    const flight =
-      !pose.length && (scan.model === 'basic' || scan.model === 'fallback')
-        ? ballOnlyFlight(area, t, ratio, cal)
-        : flightFor(area, t, pose, cal, ratio)
-    if (event.manual) {
+    const flight = flightFor(area, t, pose, cal, ratio)
+    if (event.placed && cal.mode === 'free') {
+      flight.landingCourt = event.placed
+      flight.landingSource = 'placed'
+    }
+    if (event.manual && cal.mode !== 'free') {
       const m = event.manual
       flight.landingCourt = safeGround(m.image, cal)
       flight.landingImage = m.image
@@ -427,10 +397,8 @@ export function makeSession(
     model: scan.model,
     audio: !!scan.sounds.length,
   }
+  addTrainingContext(shots)
   const summary = computeSessionSummary(shots)
-  if (!stats.poseFrames && (scan.model === 'basic' || scan.model === 'fallback')) {
-    summary.improvements = []
-  }
   return {
     id: 'rallyscope-' + sourceType + '-' + Date.now(),
     sourceType,

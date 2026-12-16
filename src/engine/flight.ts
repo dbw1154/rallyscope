@@ -747,40 +747,6 @@ function baseFlight(
   }
 }
 
-// Without a tracked wrist, use only measured ball fragments. A sudden
-// sound by itself cannot establish a launch position or a distance scale.
-export function ballOnlyFlight(frames: ScanFrame[], contact: number, ratio: number, cal: CourtCalibration) {
-  // At a fixed camera the selected player's contact should be in the
-  // near half. A distant, brightly lit player must not anchor the track.
-  if (cal.mode !== 'free') {
-    const [a, b, c, d] = cal.corners
-    const line = (a.y + b.y) * 0.33 + (c.y + d.y) * 0.17
-    frames = frames.map((f) => {
-      const floor = line - Math.max(0, Math.abs(f.time - contact) - 0.035) * 1.55
-      if (floor < 0) return f
-      const near = (p: Point2D) => p.y >= floor
-      return { ...f, balls: f.balls.filter(near), colors: f.colors?.filter(near) }
-    })
-  }
-  const track = (incoming: boolean) => {
-    const bright = follow(frames, contact, undefined, ratio, incoming, true)
-    return bright.length ? bright : follow(frames, contact, undefined, ratio, incoming)
-  }
-  const outgoing = track(false)
-  const approach = track(true)
-  const arrival = approach[approach.length - 1]
-  const start = outgoing[0]
-  const joined =
-    arrival &&
-    start &&
-    start.time - arrival.time < 0.19 &&
-    Math.hypot((start.x - arrival.x) * ratio, start.y - arrival.y) < 0.2
-  return {
-    ...none(outgoing),
-    approach: joined || !start ? approach : [],
-  }
-}
-
 // Keep arrival and departure separate. Blending samples from opposite sides of
 // impact makes the trajectory turn before reaching the racquet.
 export function flightFor(

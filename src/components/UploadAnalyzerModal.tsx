@@ -3,6 +3,7 @@ import { checkAbort, withIdleLimit } from '../engine/abort'
 import { useEffect, useRef, useState } from 'react'
 import { Copy, FileVideo, Film, FolderOpen, ShieldCheck } from 'lucide-react'
 import { analyzeFile, type Scan } from '../engine/videoPipeline'
+import { requestPoseAssets, useWorkerModel } from '../engine/modelAssets'
 import type { ModelRead } from '../engine/scan'
 import { autoCourt } from '../engine/autoCourt'
 import { DEFAULT_COURT_CALIBRATION, projectCourtToImage } from '../engine/homography'
@@ -19,7 +20,7 @@ type Media = {
   convert: boolean
   image: ImageData
 }
-export type Completed = { session: AnalysisSession; scan?: Scan; key?: string; retryFile?: Blob }
+export type Completed = { session: AnalysisSession; scan?: Scan; key?: string }
 
 function Elapsed() {
   const [seconds, setSeconds] = useState(0)
@@ -91,7 +92,7 @@ function Calibration({
   cal,
   setCal,
 }: {
-  media: Media
+  media: Pick<Media, 'image'>
   cal: CourtCalibration
   setCal: (c: CourtCalibration) => void
 }) {
@@ -172,11 +173,14 @@ function Calibration({
 function valid(c: CourtCalibration) {
   return (
     c.mode === 'free' ||
-    c.corners.every((a, i, q) => {
-      const b = q[(i + 1) % 4],
-        d = q[(i + 2) % 4]
-      return (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) > 0.002
-    })
+    (c.corners[0].x < c.corners[1].x &&
+      c.corners[3].y > c.corners[0].y &&
+      c.corners[2].y > c.corners[1].y &&
+      c.corners.every((a, i, q) => {
+        const b = q[(i + 1) % 4],
+          d = q[(i + 2) % 4]
+        return (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) > 0.002
+      }))
   )
 }
 
@@ -186,6 +190,111 @@ async function keyFor(file: Blob, cal: CourtCalibration) {
   return Array.from(new Uint8Array(digest)).join('-') + JSON.stringify(cal)
 }
 
+export function CourtEditor({
+  video,
+  initial,
+  onClose,
+  onApply,
+}: {
+  video: HTMLVideoElement | null
+  initial: CourtCalibration
+  onClose: () => void
+  onApply: (cal: CourtCalibration) => void
+}) {
+  const [image, setImage] = useState<ImageData>()
+  const [cal, setCal] = useState<CourtCalibration>({ ...initial, mode: 'baseline' })
+  const [detected, setDetected] = useState<CourtCalibration>()
+  const [error, setError] = useState('')
+  const [changed, setChanged] = useState(false)
+  const [applying, setApplying] = useState(false)
+  useEffect(() => {
+    if (!video) return
+    function capture() {
+      if (!video || video.seeking || video.readyState < 2) return
+      try {
+        const canvas = document.createElement('canvas')
+        const scale = Math.min(1, 864 / Math.max(video.videoWidth, video.videoHeight))
+        canvas.width = Math.round(video.videoWidth * scale)
+        canvas.height = Math.round(video.videoHeight * scale)
+        const ctx = canvas.getContext('2d')!
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+        const frame = ctx.getImageData(0, 0, canvas.width, canvas.height)
+        const guess = autoCourt(frame)
+        setImage(frame)
+        if (guess) {
+          const next = { ...guess, handedness: initial.handedness }
+          setDetected(next)
+          if (initial.mode === 'free') setCal(next)
+        }
+      } catch {
+        setError('当前帧不可用，请换一帧重试。')
+      }
+    }
+    capture()
+    video.addEventListener('seeked', capture)
+    video.addEventListener('loadeddata', capture)
+    return () => {
+      video.removeEventListener('seeked', capture)
+      video.removeEventListener('loadeddata', capture)
+    }
+  }, [video, initial])
+  const apply = () => {
+    setApplying(true)
+    setTimeout(() => {
+      try {
+        onApply(cal)
+      } catch {
+        setError('无法使用这组场线，请核对四角后重试。')
+        setApplying(false)
+      }
+    }, 20)
+  }
+  const needCorners = initial.mode === 'free' && !cal.auto && !changed
+  return (
+    <Sheet
+      title="校准球场"
+      wide
+      onClose={() => {
+        if (!applying) onClose()
+      }}
+    >
+      <p>仅用于固定全场。把 1、2 拖到远端单打线与底线的交点，3、4 对齐近端。核对中间的发球线。</p>
+      {image && (
+        <Calibration
+          media={{ image }}
+          cal={cal}
+          setCal={(next) => {
+            setCal(next)
+            setChanged(true)
+          }}
+        />
+      )}
+      {needCorners ? (
+        <p>未识别到完整场线。场地有裁切或镜头在移动时，请返回使用手记落点。</p>
+      ) : (
+        <p>按当前画面重算整场落点和球速，保留逐拍时间和球路标记。无需重新解码。</p>
+      )}
+      {!valid(cal) && <p role="alert">角点顺序不对或发生重叠，请重新对齐。</p>}
+      {error && <p role="alert">{error}</p>}
+      <div className="row">
+        {detected && (
+          <Button disabled={applying} onClick={() => setCal(detected)}>
+            自动对齐
+          </Button>
+        )}
+        <Button
+          variant="filled"
+          className="wide"
+          disabled={!image || !valid(cal) || needCorners || applying}
+          onClick={apply}
+        >
+          {applying ? '更新中…' : '应用到整场'}
+        </Button>
+      </div>
+    </Sheet>
+  )
+}
+
 export function UploadAnalyzerModal({
   onClose,
   onDemo,
@@ -193,10 +302,8 @@ export function UploadAnalyzerModal({
   recording,
   previous,
   lefty,
-  retryFile,
 }: {
   lefty?: boolean
-  retryFile?: Blob
   onClose: () => void
   onDemo: () => void
   onDone: (r: Completed) => void
@@ -212,7 +319,7 @@ export function UploadAnalyzerModal({
     input.current.click()
   }
   const controller = useRef<AbortController | null>(null)
-  const skip = useRef<AbortController | null>(null)
+  const prepare = useRef<AbortController | null>(null)
   const owned = useRef('')
   const [media, setMedia] = useState<Media>()
   const [cal, setCal] = useState<CourtCalibration>(DEFAULT_COURT_CALIBRATION)
@@ -220,7 +327,9 @@ export function UploadAnalyzerModal({
   const [stage, setStage] = useState('')
   const [progress, setProgress] = useState(0)
   const [model, setModel] = useState<ModelRead>()
-  const [basic, setBasic] = useState(false)
+  const [interrupted, setInterrupted] = useState(false)
+  const [warm, setWarm] = useState<ModelRead>()
+  const [installed, setInstalled] = useState(false)
   const [silent, setSilent] = useState(false)
   const [copyState, setCopyState] = useState<'pending' | 'done' | 'fallback'>('pending')
   const siteUrl = location.origin + location.pathname
@@ -242,9 +351,26 @@ export function UploadAnalyzerModal({
   }
   useEffect(() => {
     if (recording) void pick(recording)
-    else if (retryFile) void pick(retryFile)
-    return reset
-  }, [recording, retryFile])
+    // Choosing a video and lining up the court are useful warmup time.
+    const controller = new AbortController()
+    prepare.current = controller
+    let last = -Infinity
+    void requestPoseAssets(useWorkerModel(), controller.signal, (loaded, total) => {
+      if (controller.signal.aborted || (performance.now() - last < 180 && loaded !== total)) return
+      last = performance.now()
+      setWarm({ loaded, total })
+    })
+      .then(() => {
+        if (!controller.signal.aborted) setInstalled(true)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setInterrupted(true)
+      })
+    return () => {
+      controller.abort()
+      reset()
+    }
+  }, [recording])
   useEffect(() => {
     setKey(undefined)
     if (!media || !previous.key) return
@@ -278,15 +404,11 @@ export function UploadAnalyzerModal({
       )
       checkAbort(abort.signal)
       const court = autoCourt(next.image)
-      setCal(
-        f === retryFile
-          ? previous.session.courtCalibration
-          : {
-              ...(court ?? DEFAULT_COURT_CALIBRATION),
-              mode: court ? 'baseline' : 'free',
-              handedness: lefty && f === recording ? 'left' : 'right',
-            },
-      )
+      setCal({
+        ...(court ?? DEFAULT_COURT_CALIBRATION),
+        mode: court ? 'baseline' : 'free',
+        handedness: lefty && f === recording ? 'left' : 'right',
+      })
       setMedia(next)
       setStage('')
     } catch (e) {
@@ -307,6 +429,8 @@ export function UploadAnalyzerModal({
     }
   }
   function cancel() {
+    prepare.current?.abort()
+    setInterrupted(true)
     controller.current?.abort()
     setBusy(false)
     setStage('')
@@ -318,10 +442,7 @@ export function UploadAnalyzerModal({
     if (!media || !valid(cal) || busy) return
     const abort = new AbortController()
     controller.current = abort
-    const skipModel = new AbortController()
-    skip.current = skipModel
     setBusy(true)
-    setBasic(false)
     setSilent(false)
     setModel(undefined)
     setError('')
@@ -357,16 +478,14 @@ export function UploadAnalyzerModal({
           if (!abort.signal.aborted) {
             setStage(label)
             setModel(typeof detail === 'object' ? detail : undefined)
-            if (detail === 'basic') setBasic(true)
+            if (typeof detail === 'object') setWarm(detail)
+            if (n >= 0.1) setInstalled(true)
             if (detail === 'silent') setSilent(true)
             setProgress(Math.round(clamp(n) * 100))
           }
         },
         abort.signal,
-        media.file === recording || (media.file === retryFile && previous.session.sourceType === 'live')
-          ? 'live'
-          : 'upload',
-        skipModel.signal,
+        media.file === recording ? 'live' : 'upload',
       )
       checkAbort(abort.signal)
       if (scan.playable) {
@@ -376,8 +495,7 @@ export function UploadAnalyzerModal({
       }
       session.videoUrl = owned.current
       owned.current = ''
-      const full = scan.model === 'ready'
-      onDone({ session, scan, key: full ? id : undefined, retryFile: full ? undefined : media.file })
+      onDone({ session, scan, key: id })
     } catch (e) {
       if (abort.signal.aborted) return
       setError(
@@ -395,7 +513,7 @@ export function UploadAnalyzerModal({
   const change = (mode: CourtCalibration['mode']) => setCal({ ...cal, mode })
   return (
     <Sheet
-      title={busy ? (basic ? '快速复盘' : '正在分析') : recording ? '录制复盘' : '导入视频'}
+      title={busy ? '正在分析' : recording ? '录制复盘' : '导入视频'}
       onClose={() => {
         if (busy) cancel()
         else onClose()
@@ -471,9 +589,6 @@ export function UploadAnalyzerModal({
             </Button>
           </div>
           <Calibration media={media} cal={cal} setCal={setCal} />
-          {media.file === retryFile && (
-            <p>已保留原片和机位设置。重新分析完成后，会替换当前复盘和手动校正。</p>
-          )}
           <SegmentedControl
             aria-label="拍摄机位"
             className="wide"
@@ -486,9 +601,9 @@ export function UploadAnalyzerModal({
           />
           <p>
             {cal.mode === 'free'
-              ? '适合竖屏、侧拍和移动镜头。分析挥拍和可见球路，跳过场地距离与球速。'
-              : (cal.auto ? '已初步识别场线。' : '') +
-                '拖动四角对齐单打边线与底线，1、2 在对面，3、4 在近侧。'}
+              ? '适合侧拍和移动镜头。需要自动落点和球速时，请用固定镜头拍全场，选「固定全场」对齐四角。'
+              : (cal.auto ? '已识别球场。' : '') +
+                '请对齐单打四角，1、2 在远端，3、4 在近端。用于估算球速和落点。'}
           </p>
           <div className="row">
             <span>持拍手</span>
@@ -513,8 +628,27 @@ export function UploadAnalyzerModal({
               </Button>
             </details>
           )}
+          {!cached && warm && (
+            <div className="setup-line">
+              <span>动作模型</span>
+              <b>
+                {installed
+                  ? '本机已就绪'
+                  : interrupted || error.includes('动作模型')
+                    ? '可继续下载'
+                    : mb(warm.loaded) + ' / ' + mb(warm.total) + ' MB'}
+              </b>
+            </div>
+          )}
+          {error && <p role="alert">{error}</p>}
           <Button variant="filled" className="wide" disabled={!valid(cal)} onClick={start}>
-            {cached ? '打开已有复盘' : '开始分析'}
+            {cached
+              ? '打开已有复盘'
+              : error.includes('动作模型')
+                ? '继续下载并分析'
+                : error
+                  ? '重新分析'
+                  : '开始分析'}
           </Button>
         </>
       )}
@@ -539,24 +673,16 @@ export function UploadAnalyzerModal({
             max={100}
           />
           {model ? (
-            <>
-              <p>首次加载需要联网。若模型文件连续 8 秒没有新数据，将自动转为快速复盘。</p>
-              <Button variant="filled" className="wide" onClick={() => skip.current?.abort()}>
-                先用快速复盘
-              </Button>
-              <p className="scan-explain">快速复盘用击球声和球路分拍，不含骨架。稍后可用原片重试。</p>
-            </>
+            <p>正在准备识别文件，视频留在本机。已校验的分段可以续传，下次优先从本机读取。</p>
           ) : (
             <p>
               {!busy
                 ? '正在本机读取首帧。'
-                : basic
-                  ? '按声音和可见球路查找击球。稍后可以重试动作识别。'
-                  : silent
-                    ? '音轨未响应，已改用画面分析。请保持页面在前台。'
-                    : stage === '检查触球声音'
-                      ? '音轨只辅助判断击球时间，超时将自动跳过。'
-                      : '视频只在本机处理，请保持页面在前台。'}
+                : silent
+                  ? '音轨未响应，已改用画面分析。请保持页面在前台。'
+                  : stage === '检查触球声音'
+                    ? '音轨只辅助判断击球时间，超时将自动跳过。'
+                    : '视频只在本机处理，请保持页面在前台。'}
             </p>
           )}
           <Button className="wide" onClick={cancel}>
@@ -573,7 +699,7 @@ export function UploadAnalyzerModal({
           保存本次原始录制
         </a>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && !media && <p role="alert">{error}</p>}
       {error &&
         error.includes('浏览器') &&
         /^https?:$/.test(location.protocol) &&

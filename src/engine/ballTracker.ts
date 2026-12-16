@@ -14,6 +14,7 @@ export function nearFace(p: Point2D, pose: PoseLandmark[] | undefined, ratio: nu
   const radius = Math.min(0.055, Math.max(0.016, ears * 0.8))
   return Math.hypot((p.x - head.x) * ratio, p.y - head.y) < radius
 }
+const seeds: number[] = []
 let weights = new Uint8Array(0)
 let queue = new Int32Array(0)
 const unit = (n: number) => Math.min(1, Math.max(0, n))
@@ -146,12 +147,13 @@ export function candidates(current: ImageData, previous: ImageData | null) {
     queue = new Int32Array(size)
   }
   let n = 0
-  const seeds: number[] = []
+  seeds.length = 0
   for (let i = w + 1; i < size - w - 1; i++) {
     const k = i * 4,
-      g = d[k + 1],
-      delta = g - (old ? old[k + 1] : 0)
+      g = d[k + 1]
     if (g < 90) continue
+    const delta = g - (old ? old[k + 1] : 0)
+    if (old && delta === 0 && old[k + 2] === d[k + 2]) continue
     if (delta < 10 && (g - d[k + 2] < 48 || !old || delta + old[k + 2] - d[k + 2] < 25)) continue
     const r = d[k],
       b = d[k + 2]

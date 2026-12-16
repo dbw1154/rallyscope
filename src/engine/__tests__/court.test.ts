@@ -54,3 +54,29 @@ it('separates number labels on repeated landings without changing the measured c
     for (const b of labels.slice(i + 1)) expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(18)
   }
 })
+
+it('keeps the selected outline clear of neighbouring dots on a compact court', () => {
+  const labels = placeNumbers(
+    [
+      { x: 100, y: 64 },
+      { x: 100, y: 64 },
+      { x: 103, y: 62 },
+      { x: 112, y: 58 },
+    ],
+    248,
+  )
+  for (const [i, a] of labels.entries()) {
+    for (const b of labels.slice(i + 1)) expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(30)
+  }
+})
+
+it('keeps nearby in-court markers inside the baseline when space is available', () => {
+  const dots = [
+    { x: 103, y: 59 },
+    { x: 105, y: 49 },
+    { x: 142, y: 155 },
+    { x: 122, y: 49 },
+  ]
+  const labels = placeNumbers(dots, 248)
+  for (const q of labels) expect(q.y >= 36 && q.y <= 230 && q.x >= 45 && q.x <= 195).toBe(true)
+})

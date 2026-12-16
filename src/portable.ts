@@ -1,3 +1,4 @@
+import { assetPath } from './engine/localAssets'
 import { checkAbort } from './engine/abort'
 import { makeSession, type Contact } from './engine/timeline'
 import type { Scan } from './engine/scan'
@@ -28,7 +29,7 @@ async function resources(url: string, signal: AbortSignal) {
     }
   }
   const [page, media] = await Promise.all([
-    fetch(import.meta.env.BASE_URL + 'assets/portable-v3.txt', { signal }),
+    fetch(assetPath('assets/portable-v3.txt'), { signal }),
     fetch(url, { signal }),
   ])
   if (!page.ok || !media.ok) throw Error('请联网刷新一次以缓存复盘界面。')

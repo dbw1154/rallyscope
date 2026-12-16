@@ -14,13 +14,16 @@ import {
   TopBar,
   UploadAnalyzerModal,
 } from './components'
+import { contactsOf } from './components/Correction'
+import { CourtEditor } from './components/UploadAnalyzerModal'
 import type { Completed } from './components/UploadAnalyzerModal'
 import { createDemoSession } from './data/demoSession'
 import { MobileShareBanner } from './components/MobileShareBanner'
-import { poseAt, revise, type Contact } from './engine/timeline'
-import type { AnalysisSession, ShotRecord } from './types/analysis'
+import { PlaybackClock } from './components/playback'
+import { phaseAt, revise, type Contact } from './engine/timeline'
+import type { AnalysisSession, ShotRecord, CourtCalibration, Point2D } from './types/analysis'
 
-type Screen = 'review' | 'live' | 'summary' | 'upload' | 'retry' | 'edit'
+type Screen = 'review' | 'live' | 'summary' | 'upload' | 'edit' | 'court' | 'land'
 const demo = (): Completed => ({ session: createDemoSession() })
 
 export default function App({ initial }: { initial?: Completed }) {
@@ -31,17 +34,22 @@ export default function App({ initial }: { initial?: Completed }) {
   const [recording, setRecording] = useState<{ blob: Blob; lefty: boolean }>()
   const [undo, setUndo] = useState<AnalysisSession>()
   const [time, setTime] = useState(() => session.shots[0]?.contactTime ?? 0)
-  const [dark, setDark] = useState(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false)
+  const [dark, setDark] = useState(() => {
+    try {
+      return localStorage.getItem('rallyscope-appearance') !== 'light'
+    } catch {
+      return true
+    }
+  })
   const [playing, setPlaying] = useState(false)
   const [rate, setRate] = useState(1)
   const [loop, setLoop] = useState<ShotRecord>()
   const [show, setShow] = useState(true)
   const [warning, setWarning] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
-  const clock = useRef(time)
+  const [clock] = useState(() => new PlaybackClock(time))
   const { shots, videoUrl, duration } = session
   const shot: ShotRecord | undefined = loop ?? shots.reduce((a, b) => (b.startTime <= time ? b : a), shots[0])
-  const frame = poseAt(session.timeline ?? shot?.poseFrames ?? [], time)
   const free = session.courtCalibration.mode === 'free'
   useEffect(
     () => () => {
@@ -50,9 +58,10 @@ export default function App({ initial }: { initial?: Completed }) {
     [videoUrl],
   )
   const pause = useCallback(() => {
+    setTime(clock.current)
     setPlaying(false)
     videoRef.current?.pause()
-  }, [])
+  }, [clock])
   const resetLoop = useCallback(() => {
     setLoop(undefined)
     if (loop) setRate(1)
@@ -62,11 +71,11 @@ export default function App({ initial }: { initial?: Completed }) {
       pause()
       resetLoop()
       const next = Math.max(0, Math.min(t, duration))
-      clock.current = next
+      clock.present(next)
       if (videoRef.current && videoRef.current.readyState >= 1) videoRef.current.currentTime = next
       setTime(next)
     },
-    [duration, pause, resetLoop],
+    [duration, pause, resetLoop, clock],
   )
   const select = useCallback(
     (s: ShotRecord) => {
@@ -128,6 +137,8 @@ export default function App({ initial }: { initial?: Completed }) {
     const play = () => {
       if (v) void v.play().catch(fail)
     }
+    let marker = ''
+    let index = 0
     function render(t: number) {
       if (stopped) return
       if (loop && (t >= loop.endTime - 0.01 || v?.ended)) {
@@ -140,8 +151,25 @@ export default function App({ initial }: { initial?: Completed }) {
         t = duration
         setPlaying(false)
       }
-      clock.current = t
-      setTime(t)
+      clock.present(t)
+      // Update text only at a semantic boundary. Keep the active swing
+      // and its advice stable while the frame clock advances.
+      while (index + 1 < shots.length && shots[index + 1].startTime <= t) index++
+      while (index > 0 && shots[index].startTime > t) index--
+      const at = loop ?? shots[index]
+      const next = at
+        ? at.id +
+          '-' +
+          phaseAt(t, at.phaseTimes) +
+          '-' +
+          (t >= at.startTime && t <= at.endTime) +
+          '-' +
+          (t >= at.contactTime)
+        : 'empty'
+      if (next !== marker || t >= duration) {
+        marker = next
+        setTime(t)
+      }
     }
     function tick(now: number) {
       if (stopped) return
@@ -149,7 +177,21 @@ export default function App({ initial }: { initial?: Completed }) {
       previous = now
       raf = requestAnimationFrame(tick)
     }
+    let received = performance.now()
+    // Some mobile webviews expose rVFC but lose callbacks after a seek or
+    // an app switch. Keep the graph and pose moving while the decoder runs.
+    const catchUp = () => {
+      if (!v || stopped || v.paused || raf || performance.now() - received < 350) return
+      if (!v.seeking && v.currentTime > clock.current + 0.015) render(v.currentTime)
+      // timeupdate is only a wake-up signal. Its interval on some phones
+      // is a quarter of a second, too coarse to drive the wrist overlay.
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        catchUp()
+      })
+    }
     function presented(_: number, metadata: VideoFrameCallbackMetadata) {
+      received = performance.now()
       if (!v || stopped) return
       // A keyframe seek can present one frame just before the requested start.
       if (!v.seeking) render(loop ? Math.max(loop.startTime, metadata.mediaTime) : metadata.mediaTime)
@@ -158,16 +200,18 @@ export default function App({ initial }: { initial?: Completed }) {
     const ended = () => render(duration)
     v?.addEventListener('ended', ended)
     play()
-    if (v && typeof v.requestVideoFrameCallback === 'function')
+    if (v && typeof v.requestVideoFrameCallback === 'function') {
+      v.addEventListener('timeupdate', catchUp)
       callback = v.requestVideoFrameCallback(presented)
-    else raf = requestAnimationFrame(tick)
+    } else raf = requestAnimationFrame(tick)
     return () => {
       stopped = true
       cancelAnimationFrame(raf)
       if (callback) v?.cancelVideoFrameCallback(callback)
+      v?.removeEventListener('timeupdate', catchUp)
       v?.removeEventListener('ended', ended)
     }
-  }, [playing, rate, duration, loop, videoUrl])
+  }, [playing, rate, duration, loop, videoUrl, shots, clock])
   const toggle = useCallback(() => {
     setWarning('')
     if (playing) {
@@ -182,11 +226,20 @@ export default function App({ initial }: { initial?: Completed }) {
     resetLoop()
     setHome(true)
   }, [pause, resetLoop])
-  const switchTheme = useCallback(() => setDark((v) => !v), [])
+  const switchTheme = useCallback(() => {
+    setDark(!dark)
+    try {
+      localStorage.setItem('rallyscope-appearance', dark ? 'light' : 'dark')
+    } catch {
+      /* Private mode */
+    }
+  }, [dark])
   const cameraAction = useCallback(() => open('live'), [open])
   const uploadAction = useCallback(() => open('upload'), [open])
   const reportAction = useCallback(() => open('summary'), [open])
   const correct = useCallback(() => open('edit'), [open])
+  const calibrate = useCallback(() => open('court'), [open])
+  const land = useCallback(() => open('land'), [open])
   const toggleSkeleton = useCallback(() => setShow((v) => !v), [])
   const toggleLoop = useCallback(() => {
     if (!shot) return
@@ -210,13 +263,19 @@ export default function App({ initial }: { initial?: Completed }) {
     setRate(0.25)
     setPlaying(true)
   }, [shot, loop, rate, pause, resetLoop, seek])
-  function edit(events: Contact[], t: number) {
+  function edit(events: Contact[], t: number, cal?: CourtCalibration) {
     if (!scan) return
     setUndo(session)
-    const next = revise(session, events, scan)
-    setResult({ ...result, session: next })
+    const next = revise(cal ? { ...session, courtCalibration: cal } : session, events, scan)
+    setResult({ ...result, session: next, key: cal ? undefined : result.key })
     setScreen('review')
     seek(t)
+  }
+  function place(point?: Point2D) {
+    if (!shot || !free) return
+    const events = contactsOf(session)
+    events[shot.id - 1].placed = point
+    edit(events, shot.contactTime)
   }
   if (screen === 'live')
     return (
@@ -229,13 +288,12 @@ export default function App({ initial }: { initial?: Completed }) {
         }}
       />
     )
-  const upload = (screen === 'upload' || screen === 'retry') && (
+  const upload = screen === 'upload' && (
     <UploadAnalyzerModal
       onClose={() => open('review')}
       onDone={load}
       previous={result}
       recording={recording?.blob}
-      retryFile={screen === 'retry' ? result.retryFile : undefined}
       lefty={recording?.lefty}
       onDemo={() => load(demo())}
     />
@@ -253,10 +311,9 @@ export default function App({ initial }: { initial?: Completed }) {
       </>
     )
   const d = session.diagnostics
-  const basic = !!d && !d.poseFrames && d.model !== 'ready'
   return (
     <main
-      data-glisse-refraction={playing ? 'off' : undefined}
+      data-glisse-refraction="off"
       data-playing={playing}
       data-theme={dark ? 'dark' : 'light'}
       className={'workspace review ' + (dark ? 'night' : 'day')}
@@ -287,28 +344,8 @@ export default function App({ initial }: { initial?: Completed }) {
         </div>
       )}
       {warning && <p role="alert">{warning}</p>}
-      {basic ? (
-        <section className="notice basic-review">
-          <div>
-            <h3>快速复盘</h3>
-            <p>
-              {d?.audio
-                ? '根据声音和可见球路标出可能的击球，请回看核对。'
-                : '没有可用的击球声，可在触球时手动标记。'}
-              本次未启用人体骨架。
-            </p>
-          </div>
-          {result.retryFile && (
-            <Button variant="filled" onClick={() => open('retry')}>
-              重试动作识别
-            </Button>
-          )}
-        </section>
-      ) : (
-        d &&
-        !d.poseFrames && (
-          <p className="notice">没有连续识别到球员，请换用全身入镜的视频。仍可手动标记击球。</p>
-        )
+      {d && !d.poseFrames && (
+        <p className="notice">没有连续识别到球员，请换用全身入镜的视频。也可以手动标记击球。</p>
       )}
       <div className="layout">
         <div className="column">
@@ -316,7 +353,7 @@ export default function App({ initial }: { initial?: Completed }) {
             key={session.id}
             session={session}
             shot={shot}
-            frame={frame}
+            playhead={clock}
             videoRef={videoRef}
             time={time}
             playing={playing}
@@ -330,7 +367,7 @@ export default function App({ initial }: { initial?: Completed }) {
             looping={!!loop}
             onLoop={toggleLoop}
           />
-          {shot && !basic && <CoachingCard shot={shot} onReview={review} onPause={pause} />}
+          {shot && <CoachingCard shot={shot} onReview={review} onPause={pause} />}
           {session.sourceType === 'live' && (
             <a className="link" download="训练回放" href={videoUrl}>
               保存录制视频
@@ -339,31 +376,37 @@ export default function App({ initial }: { initial?: Completed }) {
         </div>
         {shot ? (
           <div className="column">
-            {!basic && (
-              <KineticChainPanel
-                shot={shot}
-                frame={frame}
-                videoRef={videoRef}
-                time={time}
-                show={show}
-                onPause={pause}
-                playing={playing}
-                onPlay={toggle}
-                fps={session.fps}
-                looping={!!loop && rate === 0.25}
-                lefty={session.courtCalibration.handedness === 'left'}
-                onToggle={toggleSkeleton}
-                onSeek={seek}
-                onReplay={replay}
-              />
-            )}
+            <KineticChainPanel
+              shot={shot}
+              playhead={clock}
+              timeline={session.timeline}
+              videoRef={videoRef}
+              time={time}
+              show={show}
+              onPause={pause}
+              playing={playing}
+              onPlay={toggle}
+              fps={session.fps}
+              looping={!!loop && rate === 0.25}
+              lefty={session.courtCalibration.handedness === 'left'}
+              onToggle={toggleSkeleton}
+              onSeek={seek}
+              onReplay={replay}
+            />
             <section className={'panel analysis' + (free ? ' free' : '')}>
-              {!free && <CourtMinimap shots={shots} active={shot} onSelect={select} onPause={pause} />}
+              <CourtMinimap
+                shots={shots}
+                active={shot}
+                onSelect={select}
+                onPause={pause}
+                onCalibrate={scan ? calibrate : undefined}
+                onLand={scan && !free && shot.endTime > shot.contactTime + 0.3 ? land : undefined}
+                onPlace={free && scan ? place : undefined}
+              />
               <MetricsCard
                 shot={shot}
-                basic={basic}
                 free={free}
-                time={time}
+                playhead={clock}
                 onSeek={seek}
                 demo={session.sourceType === 'demo'}
               />
@@ -380,7 +423,7 @@ export default function App({ initial }: { initial?: Completed }) {
         )}
       </div>
       <footer>
-        <span>Rallyscope 3.1.1 · 本机分析</span>
+        <span>Rallyscope 3.2 · 本机分析</span>
         {!initial && <MobileShareBanner />}
       </footer>
       {screen === 'summary' && (
@@ -395,8 +438,23 @@ export default function App({ initial }: { initial?: Completed }) {
         />
       )}
       {upload}
-      {screen === 'edit' && (
+      {screen === 'court' && (
+        <CourtEditor
+          video={videoRef.current}
+          initial={session.courtCalibration}
+          onClose={() => open('review')}
+          onApply={(cal) =>
+            edit(
+              contactsOf(session).map((event) => ({ ...event, placed: undefined })),
+              clock.current,
+              cal,
+            )
+          }
+        />
+      )}
+      {(screen === 'edit' || screen === 'land') && (
         <Correction
+          initialLand={screen === 'land'}
           session={session}
           shot={shot}
           time={time}

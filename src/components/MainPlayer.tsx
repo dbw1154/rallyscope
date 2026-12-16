@@ -1,4 +1,4 @@
-import { Button, Glass, Slider, Switch, Toolbar } from 'glisse'
+import { Button, Toolbar } from 'glisse'
 import {
   memo,
   useCallback,
@@ -25,12 +25,14 @@ import {
   VolumeX,
   PencilLine,
 } from 'lucide-react'
-import type { AnalysisSession, ShotTrace, PoseFrame, ShotRecord } from '../types/analysis'
+import type { AnalysisSession, ShotTrace, ShotRecord } from '../types/analysis'
 import { accent, hand, numberOf, clock } from './TopBar'
 import { drawDemo } from './demoCourt'
 
 import { linesFor, paintPath } from './BallOverlay'
 import { speedAt } from '../engine/trace'
+import { poseAt } from '../engine/timeline'
+import { type PlaybackClock, usePlayhead } from './playback'
 
 const ShotRail = memo(function ShotRail({
   shots,
@@ -57,50 +59,103 @@ const ShotRail = memo(function ShotRail({
   }, [id])
   return (
     <div className="shot-nav" data-glisse-refraction="off">
-      <Button
-        icon={<ChevronLeft />}
-        size="md"
+      <button
+        className="step-shot"
         aria-label="上一拍"
         disabled={id <= 1}
         onClick={() => onSelect(shots[id - 2])}
-      />
-      <div className="rail" aria-label="逐拍选择">
+      >
+        <ChevronLeft />
+      </button>
+      <div className={shots.length <= 5 ? 'rail sparse' : 'rail'} aria-label="逐拍选择">
         {shots.map((s) => (
-          <Button
+          <button
             key={s.id}
             ref={s.id === id ? selected : undefined}
             title={hand(s) + ' · ' + clock(s.contactTime)}
             className="shot-key"
-            size="lg"
-            tint={s.id === id ? '#0b1d23' : accent(s)}
-            style={
-              s.id === id
-                ? ({ '--lg-glass': accent(s), '--lg-glass-active': accent(s) } as CSSProperties)
-                : undefined
-            }
+            style={{ '--key-color': accent(s) } as CSSProperties}
             aria-pressed={s.id === id}
             aria-label={'第 ' + s.id + ' 拍 ' + hand(s)}
             onClick={() => onSelect(s)}
           >
             {numberOf(s)}
-          </Button>
+            {shots.length === 1 ? ' ' + hand(s) + ' · ' + clock(s.contactTime) : ''}
+          </button>
         ))}
       </div>
-      <Button
-        icon={<ChevronRight />}
-        size="md"
+      <button
+        className="step-shot"
         aria-label="下一拍"
         disabled={id >= shots.length}
         onClick={() => onSelect(shots[id])}
-      />
+      >
+        <ChevronRight />
+      </button>
     </div>
   )
 })
 
+function SpeedReadout({ shot, playhead }: { shot: ShotRecord; playhead: PlaybackClock }) {
+  const flight = shot.metrics.flight!
+  const label = useRef<HTMLSpanElement>(null)
+  const value = useRef<HTMLElement>(null)
+  const dot = useRef<SVGCircleElement>(null)
+  const sketch = useMemo(() => {
+    const speeds = Array.from(
+      { length: 25 },
+      (_, i) => speedAt(flight, (flight.durationSec * i) / 24) ?? shot.metrics.exitSpeedKmh,
+    )
+    const hi = Math.max(...speeds),
+      lo = Math.min(...speeds)
+    const y = (v: number) => 3 + (12 * (hi - v)) / Math.max(8, hi - lo)
+    return { points: speeds.map((v, i) => [i * 3 + 3, y(v)].join(',')).join(' '), y }
+  }, [flight, shot])
+  const previous = useRef<number>(-1)
+  useLayoutEffect(() => {
+    previous.current = -1
+  }, [shot])
+  usePlayhead(playhead, (t) => {
+    const dt = t - shot.contactTime
+    const elapsed = Math.max(0, Math.min(flight.durationSec, dt))
+    const speed = speedAt(flight, elapsed)
+    const phase = dt < -0.006 ? '出球估速' : dt > flight.durationSec ? '落地前' : '当前估速'
+    const digits = speed === undefined ? '—' : String(speed)
+    if (value.current && value.current.textContent !== digits) value.current.textContent = digits
+    if (label.current && label.current.textContent !== phase) label.current.textContent = phase
+    if (dot.current && speed !== undefined && previous.current !== elapsed) {
+      previous.current = elapsed
+      dot.current.setAttribute('cx', String(3 + (72 * elapsed) / flight.durationSec))
+      dot.current.setAttribute('cy', String(sketch.y(speed)))
+    }
+  })
+  return (
+    <div className="speed-hud" aria-label="击球后的估算速度变化">
+      <div>
+        <span ref={label} />
+        <small>km/h</small>
+      </div>
+      <b ref={value} />
+      <svg viewBox="0 0 78 19" aria-hidden="true">
+        <path d="M3 3H75M3 15H75" stroke="#ffffff44" strokeDasharray="2 3" />
+        <polyline
+          points={sketch.points}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle ref={dot} r="2.8" fill="white" stroke="currentColor" />
+      </svg>
+    </div>
+  )
+}
+
 export function MainPlayer({
   session,
   shot,
-  frame,
+  playhead,
   videoRef,
   time,
   playing,
@@ -116,7 +171,7 @@ export function MainPlayer({
 }: {
   session: AnalysisSession
   shot?: ShotRecord
-  frame?: PoseFrame
+  playhead: PlaybackClock
   videoRef: RefObject<HTMLVideoElement | null>
   time: number
   playing: boolean
@@ -136,10 +191,8 @@ export function MainPlayer({
   const [expanded, setExpanded] = useState(false)
   const [error, setError] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
-  const playhead = useRef(time)
-  useLayoutEffect(() => {
-    playhead.current = time
-  }, [time])
+  const scrub = useRef<HTMLInputElement>(null)
+  const elapsedLabel = useRef<HTMLSpanElement>(null)
   const root = useRef<HTMLElement>(null)
   const ratio = session.width && session.height ? session.width / session.height : 1.6
   const color = shot ? accent(shot) : '#65f6ca'
@@ -154,7 +207,6 @@ export function MainPlayer({
     [shot],
   )
   const paths = useMemo(() => linesFor(trace), [trace])
-  const current = active ? speedAt(shot.metrics.flight, time - shot.contactTime) : undefined
   const hasIncoming = trace.segments.some((s) => s.part === 'incoming')
   const hasOutgoing = trace.segments.some((s) => s.part === 'outgoing' && s.points.length > 1)
   const estimate = paths.some((p) => p.estimated)
@@ -174,13 +226,25 @@ export function MainPlayer({
                 ? '浅色来球 · 亮色出球'
                 : '出球轨迹') + (estimate ? ' · 虚线推算' : '')
   const speed = shot?.metrics.exitSpeedKmh
-  useLayoutEffect(() => {
+  const canvasSize = expanded || window.innerWidth > 760 ? 1080 : 760
+  const lastInk = useRef(false)
+  usePlayhead(playhead, (t) => {
+    const bar = scrub.current
+    if (bar) {
+      bar.value = String(t)
+      bar.style.setProperty('--progress', (100 * t) / session.duration + '%')
+    }
+    const elapsed = elapsedLabel.current?.firstChild
+    if (elapsed && elapsed.nodeValue !== clock(t)) elapsed.nodeValue = clock(t)
     const ctx = canvas.current?.getContext('2d')
     if (!ctx) return
+    const ink = show && shot && t >= shot.startTime - 0.001 && t <= shot.endTime + 0.001
+    if (real && !ink && !lastInk.current) return
+    lastInk.current = !!ink
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
-    if (!real) drawDemo(ctx, frame, color)
-    if (show && active) paintPath(ctx, shot, trace, paths, color, time, whole || !playing, playing)
-  }, [active, shot, time, frame, real, color, show, playing, whole, trace, paths])
+    if (!real) drawDemo(ctx, poseAt(session.timeline ?? shot?.poseFrames ?? [], t), color)
+    if (ink) paintPath(ctx, shot, trace, paths, color, t, whole || !playing, playing)
+  })
   useEffect(() => {
     const sync = () => setExpanded(document.fullscreenElement === root.current)
     const escape = (e: KeyboardEvent) => {
@@ -281,7 +345,7 @@ export function MainPlayer({
       className={'panel player' + (expanded ? ' expanded' : '')}
       ref={root}
       data-theme="dark"
-      data-glisse-refraction={playing ? 'off' : undefined}
+      data-glisse-refraction="off"
       style={{ '--shot': color, '--ratio': ratio } as CSSProperties}
     >
       <div className="screen">
@@ -291,7 +355,6 @@ export function MainPlayer({
         >
           {session.videoUrl && (
             <video
-              data-glisse-backdrop=""
               ref={videoRef}
               src={session.videoUrl}
               playsInline
@@ -307,44 +370,38 @@ export function MainPlayer({
             />
           )}
           <canvas
-            data-glisse-backdrop={real ? undefined : ''}
             ref={canvas}
-            width={real ? Math.round(1080 * Math.min(1, ratio)) : 960}
-            height={real ? Math.round(1080 * Math.min(1, 1 / ratio)) : 600}
+            width={real ? Math.round(canvasSize * Math.min(1, ratio)) : 960}
+            height={real ? Math.round(canvasSize * Math.min(1, 1 / ratio)) : 600}
             aria-label="主画面与球路"
             onClick={onToggle}
           />
         </div>
         <div className="match-hud">
-          <Glass className="shot-badge" tint="rgb(9 22 31 / 76%)">
-            {active ? (
+          <div className="shot-badge">
+            {shot && active ? (
               <>
                 <i style={{ background: color }} />
                 {numberOf(shot)} {hand(shot)}
-                {Number.isFinite(speed) ? ' · 出球约 ' + speed + ' km/h' : ''}
+                {Number.isFinite(speed) && (
+                  <span>
+                    出球约 <b>{speed}</b> km/h
+                  </span>
+                )}
               </>
             ) : shot ? (
               '拍间回放'
             ) : (
               '原片回放'
             )}
-          </Glass>
-          <Button
-            size="md"
-            tint={show ? color : '#fff'}
-            icon={<Route />}
-            aria-pressed={show}
-            onClick={() => setShow(!show)}
-          >
+          </div>
+          <button className="route-btn" aria-pressed={show} onClick={() => setShow(!show)}>
+            <Route />
             球路
-          </Button>
+          </button>
         </div>
-        {shot?.metrics.flight && (
-          <Glass aria-hidden={current === undefined} className="speed-hud" tint="rgb(9 22 31 / 78%)">
-            <span>当前估速</span>
-            <b>{current ?? '—'}</b> km/h
-          </Glass>
-        )}
+        {active && shot?.metrics.flight && <SpeedReadout shot={shot} playhead={playhead} />}
+        {expanded && active && shot && <div className="match-tip">{shot.coaching.headline}</div>}
         {error && (
           <div className="video-error" role="alert">
             无法播放画面，请重新导入并选择兼容模式。
@@ -353,16 +410,25 @@ export function MainPlayer({
       </div>
       <div className="player-bar">
         <div className="scrub">
-          <span>{clock(time)}</span>
+          <span ref={elapsedLabel}>{clock(time)}</span>
           <div className="timeline-range">
-            <Slider
+            <input
+              ref={scrub}
+              className="match-seek"
+              type="range"
               min={0}
               max={session.duration}
               step={0.001}
-              value={time}
+              defaultValue={time}
               aria-label="播放进度"
               aria-valuetext={clock(time)}
-              onValueChange={onSeek}
+              onInput={(event) => onSeek(event.currentTarget.valueAsNumber)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  onSeek(playhead.current + (e.key === 'ArrowLeft' ? -1 : 1) / session.fps)
+                }
+              }}
             />
             {session.shots.map((s) => (
               <i key={s.id} style={{ left: (s.contactTime / session.duration) * 100 + '%' }} />
@@ -377,7 +443,14 @@ export function MainPlayer({
           {shot && paths.length > 0 && show && (
             <label title="暂停时始终展示整拍">
               整拍
-              <Switch aria-label="播放时显示整拍球路" checked={whole} onCheckedChange={setWhole} />
+              <input
+                type="checkbox"
+                role="switch"
+                className="route-toggle"
+                aria-label="播放时显示整拍球路"
+                checked={whole}
+                onChange={(e) => setWhole(e.currentTarget.checked)}
+              />
             </label>
           )}
           {real && !expanded && (

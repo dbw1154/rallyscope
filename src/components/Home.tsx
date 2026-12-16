@@ -1,3 +1,5 @@
+import { ModelSetup } from './ModelSetup'
+import { assetPath } from '../engine/localAssets'
 import { Button, Glass } from 'glisse'
 import {
   ArrowUpRight,
@@ -21,13 +23,12 @@ export function Home({
   onReview: () => void
   resume: boolean
 }) {
-  const base = import.meta.env.BASE_URL
   return (
     <main className="home">
       <div className="court-light" aria-hidden="true" />
       <header className="topbar">
         <div className="brand">
-          <img src={base + 'icon.svg'} alt="" />
+          <img src={assetPath('icon.svg')} alt="" />
           Rallyscope
         </div>
         <Button size="lg" onClick={onReview} icon={resume ? <ArrowUpRight /> : <CirclePlay />}>
@@ -36,7 +37,7 @@ export function Home({
       </header>
       <section className="welcome" data-theme="dark">
         <div className="court-art" aria-hidden="true">
-          <img data-glisse-backdrop="" src={base + 'practice.svg'} alt="" />
+          <img data-glisse-backdrop="" src={assetPath('practice.svg')} alt="" />
           <Glass className="focus-lens" variant="clear" />
         </div>
         <div className="intro">
@@ -76,9 +77,10 @@ export function Home({
           </div>
         </section>
       </div>
+      <ModelSetup />
       <footer>
         <MobileShareBanner />
-        <small>Rallyscope 3.1.1</small>
+        <small>Rallyscope 3.2</small>
       </footer>
     </main>
   )

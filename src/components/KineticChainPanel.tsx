@@ -1,9 +1,10 @@
-import { Button, Slider, SegmentedControl, Toolbar } from 'glisse'
+import { Button, Toolbar } from 'glisse'
 import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { Bone, Maximize, Play, Pause, SkipBack, SkipForward } from 'lucide-react'
 import type { CorePhase, Point2D, PoseFrame, ShotRecord, SwingPhase } from '../types/analysis'
 import { frameCrop } from '../engine/framing'
-import { phaseAt } from '../engine/timeline'
+import type { PlaybackClock } from './playback'
+import { phaseAt, poseAt } from '../engine/timeline'
 import { accent, phases } from './TopBar'
 import { Sheet } from './CoachingCard'
 import { drawDemo } from './demoCourt'
@@ -38,9 +39,9 @@ export function drawSkeleton(
 ) {
   const visible = (i: number) => l[i] && (l[i].visibility ?? 1) > 0.23
   const arm = (i: number) => i === wrist || i === wrist - 2
-  const core = '#66d9ff',
-    leg = '#bded6c',
-    grip = '#ffac84'
+  const core = '#4be5ff',
+    leg = '#cef767',
+    grip = '#ff8749'
   const tone = (i: number) =>
     arm(i) ? grip : i > 24 ? leg : i === 15 || i === 16 || i === 13 || i === 14 ? color : core
   ctx.save()
@@ -163,7 +164,8 @@ export function phaseCue(shot: ShotRecord, phase: SwingPhase) {
 
 export function KineticChainPanel({
   shot,
-  frame,
+  timeline,
+  playhead,
   videoRef,
   time,
   show,
@@ -178,7 +180,8 @@ export function KineticChainPanel({
   fps,
 }: {
   shot: ShotRecord
-  frame?: PoseFrame
+  timeline?: PoseFrame[]
+  playhead: PlaybackClock
   videoRef: RefObject<HTMLVideoElement | null>
   time: number
   show: boolean
@@ -194,6 +197,9 @@ export function KineticChainPanel({
 }) {
   const [expanded, setExpanded] = useState(false)
   const size = expanded ? 2 : 1
+  const actionBar = useRef<HTMLInputElement>(null)
+  const status = useRef<HTMLElement>(null)
+  const visible = useRef(true)
   const left = useRef<HTMLCanvasElement>(null),
     right = useRef<HTMLCanvasElement>(null)
   const color = accent(shot),
@@ -216,7 +222,19 @@ export function KineticChainPanel({
   useLayoutEffect(() => {
     const video = videoRef.current
     const redraw = () => {
+      if (!visible.current && playing) return
       if (video && (video.seeking || video.readyState < 2)) return
+      const time = playhead.current
+      const frame = poseAt(timeline ?? shot.poseFrames, time)
+      if (actionBar.current) actionBar.current.value = String(time)
+      if (status.current) {
+        const text = !frame?.landmarks.length
+          ? '此刻未跟到人体'
+          : frame.wristTrail.length < 2
+            ? '手腕点不足'
+            : ''
+        if (status.current.textContent !== text) status.current.textContent = text
+      }
       const w = video?.videoWidth || 960,
         h = video?.videoHeight || 600
       const b = (time >= shot.startTime && time <= shot.endTime ? view : frame?.playerBox) ?? {
@@ -250,17 +268,31 @@ export function KineticChainPanel({
         const trail = frame.wristTrail.slice()
         const tip = frame.landmarks[wrist]
         if (tip && (tip.visibility ?? 1) > 0.23) trail.push(tip)
-        drawTrace(ctx, trail, w, h, 1 / z, '#ffaf85')
+        drawTrace(ctx, trail, w, h, 1 / z, '#ff843d')
       }
     }
-    redraw()
+    const unsubscribe = playhead.subscribe(redraw)
+    const target = left.current
+    const observer =
+      typeof IntersectionObserver === 'function'
+        ? new IntersectionObserver(
+            ([entry]) => {
+              visible.current = entry.isIntersecting
+              if (visible.current) redraw()
+            },
+            { rootMargin: '100px' },
+          )
+        : undefined
+    if (target) observer?.observe(target)
     video?.addEventListener('seeked', redraw)
     video?.addEventListener('loadeddata', redraw)
     return () => {
+      unsubscribe()
+      observer?.disconnect()
       video?.removeEventListener('seeked', redraw)
       video?.removeEventListener('loadeddata', redraw)
     }
-  }, [frame, show, color, videoRef, time, view, shot, wrist, size])
+  }, [timeline, show, color, videoRef, playhead, view, shot, wrist, size, playing])
   const move = (t: number) => onSeek(Math.min(shot.endTime - 0.001, Math.max(shot.startTime, t)))
   const tools = useMemo(
     () => (
@@ -315,11 +347,7 @@ export function KineticChainPanel({
         <div className="trace">
           <canvas width={480 * size} height={360 * size} ref={right} aria-label="手腕动作轨迹" />
           <span>手腕轨迹</span>
-          {!frame?.landmarks.length ? (
-            <p>此刻未跟到人体</p>
-          ) : (
-            frame.wristTrail.length < 2 && <em>手腕点不足</em>
-          )}
+          <em ref={status} />
         </div>
       </div>
       {expanded && (
@@ -330,26 +358,47 @@ export function KineticChainPanel({
             aria-label={playing ? '暂停' : '播放'}
             onClick={onPlay}
           />
-          <Button icon={<SkipBack />} aria-label="前一帧" onClick={() => move(time - 1 / fps)} />
-          <Slider
+          <Button icon={<SkipBack />} aria-label="前一帧" onClick={() => move(playhead.current - 1 / fps)} />
+          <input
+            type="range"
+            ref={actionBar}
             aria-label="动作进度"
             min={shot.startTime}
             max={shot.endTime}
             step={0.001}
-            value={Math.max(shot.startTime, Math.min(shot.endTime, time))}
-            onValueChange={move}
+            defaultValue={Math.max(shot.startTime, Math.min(shot.endTime, time))}
+            onInput={(e) => move(e.currentTarget.valueAsNumber)}
           />
-          <Button icon={<SkipForward />} aria-label="后一帧" onClick={() => move(time + 1 / fps)} />
+          <Button
+            icon={<SkipForward />}
+            aria-label="后一帧"
+            onClick={() => move(playhead.current + 1 / fps)}
+          />
         </div>
       )}
-      <SegmentedControl
-        className="stages"
-        size="lg"
-        aria-label="动作阶段"
-        items={stageItems}
-        value={phase === 'ready' || phase === 'recovery' ? null : phase}
-        onValueChange={(s) => onSeek(shot.phaseTimes[s as CorePhase])}
-      />
+      <div className="stages" role="radiogroup" aria-label="动作阶段">
+        {stageItems.map(({ label, value }, i) => (
+          <button
+            key={value}
+            role="radio"
+            aria-checked={phase === value}
+            tabIndex={
+              phase === value || (i === 0 && phase === 'ready') || (i === 4 && phase === 'recovery') ? 0 : -1
+            }
+            onClick={() => onSeek(shot.phaseTimes[value])}
+            onKeyDown={(e) => {
+              if (!['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp'].includes(e.key)) return
+              e.preventDefault()
+              const next = (i + (['ArrowLeft', 'ArrowUp'].includes(e.key) ? 4 : 1)) % 5
+              const target = e.currentTarget.parentElement!.querySelectorAll('button')[next]
+              target.focus()
+              target.click()
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
       <p className="phase-cue">{phaseCue(shot, phase)}</p>
     </section>
   )

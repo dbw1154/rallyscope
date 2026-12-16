@@ -66,6 +66,8 @@ export function generateShotCoaching(
     `落点距底线约 ${m.distanceFromBaselineM.toFixed(1)} 米，${short ? '回球偏浅，下一组瞄准底线内三米。' : deep ? '压得够深，注意留出界内余量。' : '可以尝试连续打到同一区域。'}`,
     `估算上旋 ${m.spinMinRpm}–${m.spinMaxRpm} 转/分，${flat ? '加一点向上刷球的动作。' : slow ? '保持摩擦的同时加快前送。' : '保持拍面稳定，避免手腕突然翻转。'}`,
   ]
+  for (let i = detailPoints.length - 1; i >= 0; i--)
+    if (detailPoints[i].includes('NaN')) detailPoints.splice(i, 1)
   if (unstable) detailPoints.push('肩部相对髋部横移较多，回看触球前支撑脚是否踩稳。')
   if (limited) detailPoints.push('肩部转动幅度较小，试着让非持拍肩先指向来球。')
   const penalty =
@@ -77,7 +79,9 @@ export function generateShotCoaching(
     (limited ? 6 : 0)
   return {
     headline: hand + ' · ' + cue,
-    subtext: `估算出球速度 ${m.exitSpeedKmh} km/h，${slow ? '先练顺发力顺序。' : '下一组看能否稳定复现。'}`,
+    subtext: !Number.isFinite(m.exitSpeedKmh)
+      ? '回看触球时的脚步和挥拍。'
+      : `估算出球速度 ${m.exitSpeedKmh} km/h，${slow ? '先练顺发力顺序。' : '下一组看能否稳定复现。'}`,
     detailPoints,
     drillSuggestion: `做 5 次慢速${hand}空挥，默念「${cue}」。再接 10 球，数一数有几球过网后落在底线内四米区域。`,
     score: Math.max(60, 98 - penalty),
@@ -287,6 +291,115 @@ function personalCue(frames: PoseFrame[], c: Context): CoachingAdvice {
     '触球时持拍手在髋部与肩线附近。',
     '打 5 球，保持相似的触球高度，收拍后立刻做一次回位垫步。',
   )
+}
+
+// Compare like with like. A measured outcome can select one drill, but it
+// cannot prove a biomechanical cause. Keep the original body cue as evidence.
+export function addTrainingContext(shots: ShotRecord[]) {
+  const typical = (values: number[]) => {
+    const sorted = values.filter(Number.isFinite).sort((a, b) => a - b)
+    if (sorted.length < 3) return NaN
+    const n = sorted.length
+    return 0.5 * (sorted[Math.floor((n - 1) / 2)] + sorted[Math.floor(n / 2)])
+  }
+  for (const type of ['forehand', 'backhand'] as const) {
+    const like = shots.filter((s) => !s.typeUncertain && s.type === type)
+    const meanSpeed = typical(like.map((s) => s.metrics.exitSpeedKmh))
+    const lead = (s: ShotRecord) => s.contactTime - s.phaseTimes.backswing
+    const drive = (s: ShotRecord) => s.contactTime - s.phaseTimes.forward
+    const typicalLead = typical(like.map(lead))
+    const hand = type === 'forehand' ? '正手' : '反手'
+    for (const shot of shots) {
+      if (shot.type !== type) continue
+      const { coaching: cue, metrics: m, landingCourt: land } = shot
+      if (!shot.poseFrames.some((f) => Math.abs(f.time - shot.contactTime) < 0.17 && f.landmarks.length))
+        continue
+      const outcome = shot.landingSource === 'projected' ? '推算' : '估算'
+      const evidence = [cue.subtext]
+      if (Number.isFinite(m.exitSpeedKmh) && Number.isFinite(meanSpeed) && !shot.typeUncertain) {
+        evidence.push(
+          '这拍出球约 ' +
+            m.exitSpeedKmh +
+            ' km/h，本场' +
+            hand +
+            '中位数为 ' +
+            Math.round(meanSpeed) +
+            ' km/h。',
+        )
+      }
+      const rhythm = lead(shot)
+      const measured = shot.poseFrames.filter(
+        (f) => f.time <= shot.contactTime && f.time >= shot.phaseTimes.backswing - 0.04 && f.landmarks.length,
+      ).length
+      if (measured >= 4 && drive(shot) > 0.03 && rhythm > drive(shot)) {
+        evidence.push('引拍到触球约 ' + rhythm.toFixed(2) + ' 秒，前挥占 ' + drive(shot).toFixed(2) + ' 秒。')
+      }
+      function focus(phase: keyof PhaseTimestamps, headline: string, fact: string, drill: string) {
+        cue.headline = headline
+        cue.focus = phase
+        cue.subtext = cue.evidence = fact
+        cue.drillSuggestion = drill
+        evidence.unshift(fact)
+      }
+      if (Number.isFinite(m.exitSpeedKmh) && land.y > 11.885) {
+        focus(
+          'followThrough',
+          '先打过网，再拉开落点深度',
+          '这拍' + outcome + '在本方半场落地，先回看触球和反弹位置。',
+          '先核对落点。用七成力连续打 5 球，目标是过网后落到对方发球线附近。',
+        )
+      } else if (m.netClearanceCm >= 0 && m.netClearanceCm < 38) {
+        focus(
+          'followThrough',
+          '向前上方送拍，多留过网空间',
+          outcome + '球底离网带约 ' + m.netClearanceCm + ' 厘米，过网空间较小。',
+          '瞄准网带上方约一米，用同一挥拍节奏连续打 5 球，比较过网余量是否更稳定。',
+        )
+      } else if (Number.isFinite(m.exitSpeedKmh) && (land.x < -0.35 || land.x > 8.58)) {
+        focus(
+          'contact',
+          '向场内收一点，先打进目标区',
+          outcome + '落点靠近' + (land.x < 0 ? '左' : '右') + '侧场外，请结合原片核对。',
+          '把瞄准点向场内移一米，打 5 球。触球前用小步留出空间，观察落点是否更集中。',
+        )
+      } else if (Number.isFinite(m.exitSpeedKmh) && land.y < -0.45) {
+        focus(
+          'contact',
+          '把目标往底线内收两步',
+          outcome + '落点超出底线约 ' + Math.abs(land.y).toFixed(1) + ' 米，请核对反弹帧。',
+          '瞄准对方底线内两米，先用七成力打 5 球。保持随挥，检查拍面是否过早打开。',
+        )
+      } else if (Number.isFinite(m.exitSpeedKmh) && land.y > 6.4 && m.netClearanceCm > 50) {
+        focus(
+          'forward',
+          '把球送过发球线，再自然收拍',
+          outcome + '落点距对面底线 ' + land.y.toFixed(1) + ' 米。练底线相持时可以再打深一些。',
+          '在发球线与底线之间选一个目标区，向前送出 5 球，再数落入目标区的次数。',
+        )
+      } else if (measured >= 4 && !shot.typeUncertain && rhythm < typicalLead - 0.15 && rhythm < 0.5) {
+        focus(
+          'backswing',
+          '早一点转肩，为前挥留时间',
+          '这拍引拍到触球约 ' +
+            rhythm.toFixed(2) +
+            ' 秒，比本场' +
+            hand +
+            '中位数短 ' +
+            (typicalLead - rhythm).toFixed(2) +
+            ' 秒。',
+          '球过网时先转肩，让脚步继续调整距离。练 5 球，对比前挥前是否还有一次小步调整的时间。',
+        )
+      } else if (m.apexHeightM > 3.3 && m.netClearanceCm > 200 && cue.focus === 'followThrough') {
+        focus(
+          'forward',
+          '相持时，向前多送一点',
+          outcome + '弧顶约 ' + m.apexHeightM.toFixed(1) + ' 米。若本来就在练高弧线，可保留这拍。',
+          '先选一个中深区目标。保持节奏，把送拍方向稍微放平，打 5 球对比高度与深度。',
+        )
+      }
+      cue.detailPoints = [...new Set(evidence)]
+    }
+  }
 }
 
 export function computeSessionSummary(shots: ShotRecord[]): AnalysisSession['summary'] {

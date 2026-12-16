@@ -1,6 +1,7 @@
 import { Button, Toolbar } from 'glisse'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Bone, Route, SwitchCamera, Video } from 'lucide-react'
+import { requestPoseAssets, useWorkerModel } from '../engine/modelAssets'
 import { poseClient } from '../engine/poseClient'
 import { LiveTrail } from '../engine/liveTrail'
 import { Scanner } from '../engine/scan'
@@ -65,12 +66,15 @@ export function LiveCameraView({
       rate = 0
     let pose: PoseLandmark[] = [],
       wrists: Point2D[] = []
+    const loading = new AbortController()
+    let loadLabel = '准备模型'
     const trail = new LiveTrail()
     let phase: SwingPhase = 'ready'
     let lastArm = 0
     const ctx = canvas.getContext('2d')!
     const stop = () => {
       stopped = true
+      loading.abort()
       remote?.close()
       cancelAnimationFrame(raf)
       scanner?.pose.dispose()
@@ -92,15 +96,29 @@ export function LiveCameraView({
         scanner = new Scanner(w, h, { ...DEFAULT_COURT_CALIBRATION, mode: 'free' }, 12, 672)
         if (!remote && !initializing) {
           initializing = true
-          void poseClient(true).then(async (client) => {
+          // The camera joins the same verified download as the file importer.
+          const setup = async () => {
+            const worker = useWorkerModel() && !(navigator.hardwareConcurrency < 4)
+            const files = await requestPoseAssets(worker, loading.signal, (n, total) => {
+              loadLabel = '模型 ' + Math.floor((n / total) * 100) + '%'
+            })
+            if (stopped) return
+            loadLabel = '启动识别'
+            const client = worker ? await poseClient(true, files) : undefined
             if (stopped) {
               client?.close()
               return
             }
             remote = client
-            if (!remote) await scanner?.pose.init()
-            initializing = false
-          })
+            if (!remote) await scanner?.pose.init(false, worker ? undefined : files)
+          }
+          void setup()
+            .catch(() => {
+              if (!stopped) setMessage('模型加载中断，可从首页提前准备。仍可录制后复盘。')
+            })
+            .finally(() => {
+              initializing = false
+            })
         }
         pose = []
         wrists = []
@@ -157,7 +175,7 @@ export function LiveCameraView({
             fps: Math.round(rate),
             pose:
               initializing || scanner.pose.status === 'loading'
-                ? '模型加载中'
+                ? loadLabel
                 : !remote && scanner.pose.status !== 'ready'
                   ? '模型未就绪'
                   : !pose.length

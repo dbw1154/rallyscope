@@ -1,13 +1,7 @@
 export type ShotType = 'forehand' | 'backhand'
 
 export type SwingPhase =
-  | 'ready'
-  | 'backswing'
-  | 'forward'
-  | 'contact'
-  | 'followThrough'
-  | 'finish'
-  | 'recovery'
+  'ready' | 'backswing' | 'forward' | 'contact' | 'followThrough' | 'finish' | 'recovery'
 
 export type CorePhase = 'backswing' | 'forward' | 'contact' | 'followThrough' | 'finish'
 
@@ -62,6 +56,7 @@ export interface FlightProfile {
   initialVy: number
   acceleration: number
   netSec?: number
+  netHeightM?: number
 }
 
 export interface ShotMetrics {
@@ -98,7 +93,7 @@ export interface ShotRecord {
   metrics: ShotMetrics
   /** Meters from the left singles sideline and the far baseline. */
   landingCourt: Point2D
-  landingSource?: 'tracked' | 'projected' | 'manual' | 'none'
+  landingSource?: 'tracked' | 'projected' | 'manual' | 'placed' | 'none'
   landingTime?: number
   landingImage?: Point2D
   contactSource?: 'sound' | 'motion' | 'manual'

@@ -44,6 +44,7 @@ async function copyLink(url: string) {
 export function MobileShareBanner() {
   const [hidden, setHidden] = useState(
     () =>
+      location.protocol === 'file:' ||
       window.matchMedia('(display-mode: standalone)').matches ||
       (navigator as Navigator & { standalone?: boolean }).standalone === true,
   )

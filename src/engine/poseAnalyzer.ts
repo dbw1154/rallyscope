@@ -1,6 +1,6 @@
 import type { PoseLandmarker } from '@mediapipe/tasks-vision'
 import { checkAbort, withIdleLimit } from './abort'
-import { loadPoseAssets, type PoseAssets } from './modelAssets'
+import { requestPoseAssets, type PoseAssets } from './modelAssets'
 import type { Point2D, PoseLandmark, ShotType, SwingPhase } from '../types/analysis'
 
 const unit = (n: number) => Math.max(0, Math.min(1, n))
@@ -99,7 +99,7 @@ export class RealtimePoseEngine {
     const worker = typeof document === 'undefined' && typeof self !== 'undefined'
     const [{ PoseLandmarker }, files] = await Promise.all([
       import('@mediapipe/tasks-vision'),
-      assets ?? loadPoseAssets(worker, signal, () => {}),
+      assets ?? requestPoseAssets(worker, signal, () => {}),
     ])
     checkAbort(signal)
     const modelAssetBuffer = new Uint8Array(await files.model.arrayBuffer())

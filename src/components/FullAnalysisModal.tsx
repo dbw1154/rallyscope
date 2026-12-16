@@ -45,6 +45,11 @@ export function FullAnalysisModal({
   const { summary: s, shots, diagnostics: d } = session
   const count = shots.filter((v) => Number.isFinite(v.metrics.exitSpeedKmh)).length
   const landed = shots.filter((v) => Number.isFinite(v.landingCourt.x)).length
+  const apexes = shots.map((v) => v.metrics.apexHeightM).filter(Number.isFinite)
+  const over = shots.map((v) => v.metrics.netClearanceCm).filter(Number.isFinite)
+  const depths = shots.filter((v) => Number.isFinite(v.metrics.distanceFromBaselineM))
+  const spin = shots.filter((v) => Number.isFinite(v.metrics.spinMaxRpm))
+  const manual = shots.filter((v) => v.landingSource === 'placed').length
   const distribution =
     '正手 ' +
     s.forehandCount +
@@ -69,7 +74,7 @@ export function FullAnalysisModal({
         overallScore: session.sourceType === 'demo' ? s.overallScore : null,
         avgExitSpeedKmh: count ? s.avgExitSpeedKmh : null,
         maxExitSpeedKmh: count ? s.maxExitSpeedKmh : null,
-        avgDepthFromBaselineM: landed ? s.avgDepthFromBaselineM : null,
+        avgDepthFromBaselineM: depths.length ? s.avgDepthFromBaselineM : null,
         avgNetClearanceCm: shots.some((v) => Number.isFinite(v.metrics.netClearanceCm))
           ? s.avgNetClearanceCm
           : null,
@@ -100,10 +105,22 @@ export function FullAnalysisModal({
             '拍',
           ],
           ['有落点', landed, '拍'],
+          ...(count
+            ? ([
+                [
+                  '平均弧顶',
+                  apexes.length ? fmt(apexes.reduce((a, b) => a + b, 0) / apexes.length, 1) : '—',
+                  'm',
+                ],
+                ['平均过网余量', over.length ? fmt(s.avgNetClearanceCm) : '—', 'cm'],
+              ] as [string, string, string][])
+            : []),
         ]}
       />
       <p>
         {count ? '速度仅统计 ' + count + ' 拍，含模型估算。' : '当前没有可估算速度的完整球路。'}
+        {manual ? '含 ' + manual + ' 个手记落点。' : ''}
+        {spin.length ? spin.length + ' 拍有上旋参考范围。' : ''}
         {shots.some((a) => a.landingSource === 'projected') ? '落点包含推算值。' : ''}
       </p>
       {d && (
@@ -116,10 +133,10 @@ export function FullAnalysisModal({
             遇到漏点，可在「校正 / 补拍」的「球路」里逐帧点选网球。手动球点只修正画面轨迹，不会改变场地估算。
           </p>
           <p>
-            当前估速根据标定、飞行时间和高度变化推算，仅在出球到第一次落地之间显示。单机位看不清球缝旋转，无法可靠测量转速。
+            当前估速根据场地距离和飞行时间推算。球落地后显示落地前一刻的估速。上旋范围由连续球点的下坠和速度推算，不能直接测量球缝转速。
           </p>
           <p>
-            实心落点来自反弹跟踪或手动校正，虚线圈来自推算。球网下方的点表示本方落地。结果仅用于练习复盘。
+            实心落点来自反弹跟踪、手动校正或手记，虚线圈来自推算。球网下方的点表示本方落地。结果仅用于练习复盘。
           </p>
         </details>
       )}
@@ -171,8 +188,13 @@ export function FullAnalysisModal({
       <div className="shot-list">
         {shots.map((a) => (
           <button className="row" key={a.id} onClick={() => onSelect(a)}>
-            <span>
+            <span className="report-shot">
               {numberOf(a)} {hand(a)} · {clock(a.contactTime)}
+              <small>
+                {Number.isFinite(a.metrics.spinMaxRpm)
+                  ? '上旋约 ' + a.metrics.spinMinRpm + '–' + a.metrics.spinMaxRpm + ' rpm'
+                  : a.coaching.headline}
+              </small>
             </span>
             <span>
               {Number.isFinite(a.metrics.exitSpeedKmh)

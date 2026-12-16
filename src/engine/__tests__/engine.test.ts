@@ -40,7 +40,7 @@ const shot = {
   shotType: 'forehand' as const,
 }
 
-it('models a baseline drive and increases inferred spin with a steeper descent', () => {
+it('models a baseline drive but does not infer spin from a single screen drop', () => {
   const m = estimateShotMetrics(shot)
   expect(m.exitSpeedKmh).toBeGreaterThan(95)
   expect(m.exitSpeedKmh).toBeLessThan(115)
@@ -49,11 +49,8 @@ it('models a baseline drive and increases inferred spin with a steeper descent',
   expect(m.netClearanceCm).toBeGreaterThan(40)
   expect(m.netClearanceCm).toBeLessThan(150)
   expect(m.distanceFromBaselineM).toBe(2)
-  expect(m.spinMinRpm).toBeGreaterThanOrEqual(0)
-  expect(m.spinMaxRpm).toBeGreaterThan(m.spinMinRpm)
-  expect(m.spinMaxRpm).toBeLessThanOrEqual(5000)
-  expect(m.spinMaxRpm % 100).toBe(0)
-  expect(estimateShotMetrics({ ...shot, flightDurationSec: 0.7 }).spinMaxRpm).toBeGreaterThan(m.spinMaxRpm)
+  expect(m.spinMinRpm).toBeNaN()
+  expect(m.spinMaxRpm).toBeNaN()
 })
 
 function image(cx: number): ImageData {

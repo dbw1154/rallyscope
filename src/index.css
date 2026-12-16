@@ -924,22 +924,6 @@ body:has(.expanded) {
   align-items: center;
   gap: 5px;
 }
-.sheet-content .scan-explain {
-  font-size: 0.8rem;
-  margin-top: -4px;
-}
-.basic-review {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-.basic-review > div {
-  flex: 1 1 240px;
-}
-.basic-review h3 {
-  color: var(--action);
-}
 .danger-link {
   --lg-foreground: var(--alert);
 }
@@ -1097,5 +1081,51 @@ body:has(.expanded) {
 @media (max-width: 365px) {
   .top-tools .report-word {
     display: none;
+  }
+}
+.prepare-model {
+  margin: 22px auto 0;
+  text-align: center;
+  color: var(--secondary);
+  font-size: 0.83rem;
+}
+.prepare-model > div,
+.prepare-model button,
+.prepare-model > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.prepare-model button {
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--surface) 64%, transparent);
+  padding: 6px 12px;
+  color: var(--action);
+  font-weight: 580;
+}
+.prepare-model svg {
+  color: var(--action);
+  width: 16px;
+  height: 16px;
+}
+.prepare-model small {
+  display: block;
+  font-size: 0.76rem;
+  line-height: 1.6;
+  margin-top: 6px;
+  text-wrap: pretty;
+}
+.prepare-model + footer {
+  padding-top: 17px;
+}
+@media (max-width: 350px) {
+  .prepare-model button {
+    font-size: 0.78rem;
+    gap: 3px;
+    padding-inline: 8px;
   }
 }

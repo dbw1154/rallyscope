@@ -62,7 +62,11 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(cacheName)
-      await cache.addAll(shell.map((path) => new Request(path, { cache: 'reload' })))
+      await cache.addAll(
+        shell.map(
+          (path) => new Request(path, { cache: /-[\w-]{8}\.(js|css)$/.test(path) ? 'default' : 'reload' }),
+        ),
+      )
       await self.skipWaiting()
     })(),
   )
@@ -80,16 +84,27 @@ self.addEventListener('activate', (event) => {
   )
 })
 
+// An installed copy should launch promptly even if there is a nominal
+// connection but the CDN is not sending data. Keep each shell's index and
+// assets together. Installation replaces the set atomically on update.
 async function navigate(cache, request) {
+  const cached = await cache.match(indexPath, { ignoreVary: true }).catch(() => undefined)
+  if (!cached) return fetch(request)
+  const controller = new AbortController()
+  let timer
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve(cached)
+      controller.abort()
+    }, 1400)
+  })
   try {
-    const response = await fetch(request)
-    if (response.ok && isHtml(response)) {
-      await cache.put(indexPath, response.clone()).catch(() => {})
-    }
-    if (response.status < 500) return response
-    return (await cache.match(indexPath, { ignoreVary: true })) || response
+    const response = await Promise.race([fetch(request, { signal: controller.signal }), deadline])
+    return response.status >= 500 ? cached : response
   } catch {
-    return (await cache.match(indexPath, { ignoreVary: true })) || Response.error()
+    return cached
+  } finally {
+    clearTimeout(timer)
   }
 }
 

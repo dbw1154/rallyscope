@@ -43,3 +43,18 @@ it('releases startup on a silent model request, without retrying the same stalle
   expect(fetch).toHaveBeenCalledTimes(3)
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('shares a single preparation between the importer and analysis even when one consumer cancels', async () => {
+  const { requestPoseAssets } = await import('../modelAssets')
+  const fetch = vi.fn(
+    async (url: string) => new Response(readFileSync('public/models/' + url.split('/models/')[1])),
+  )
+  vi.stubGlobal('fetch', fetch)
+  const preview = new AbortController()
+  const a = requestPoseAssets(true, preview.signal, () => {})
+  const b = requestPoseAssets(true, new AbortController().signal, () => {})
+  preview.abort()
+  await expect(a).rejects.toMatchObject({ name: 'AbortError' })
+  expect((await b).wasm.size).toBe(11153641)
+  expect(fetch).toHaveBeenCalledTimes(3)
+})

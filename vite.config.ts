@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { gzipSync } from 'fflate'
 import basicSsl from '@vitejs/plugin-basic-ssl'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -20,9 +21,32 @@ const modelInfo = Object.fromEntries(
   }),
 )
 
-export default defineConfig(({ mode }) => ({
+// Split the compressed stream at fixed offsets. Each successful request can be
+// verified and resumed on a different connection without relying on Range.
+const blocks = new Map<string, Uint8Array>()
+function packagedFiles() {
+  const step = 320 * 1024
+  return Object.fromEntries(
+    modelFiles.map((path) => {
+      const packed = gzipSync(readFileSync('public/models/' + path), { level: 8, mtime: 0 })
+      const parts = []
+      for (let offset = 0; offset < packed.length; offset += step) {
+        const data = packed.subarray(offset, offset + step)
+        const digest = createHash('sha256').update(data).digest('hex')
+        blocks.set(digest, data)
+        parts.push([digest, data.length])
+      }
+      return [path, parts]
+    }),
+  )
+}
+
+export default defineConfig(({ mode, command }) => ({
   base: process.env.VITE_BASE_PATH || '/',
-  define: { __POSE_FILES__: JSON.stringify(modelInfo) },
+  define: {
+    __POSE_FILES__: JSON.stringify(modelInfo),
+    __POSE_BLOCKS__: JSON.stringify(command === 'build' ? packagedFiles() : {}),
+  },
   worker: { format: 'es' },
   // Offline reviews are complete HTML documents with embedded private video.
   // Restrict dependency discovery to the actual app entry.
@@ -49,6 +73,8 @@ export default defineConfig(({ mode }) => ({
       apply: 'build',
       enforce: 'post',
       generateBundle(_, bundle) {
+        for (const [digest, source] of blocks)
+          this.emitFile({ type: 'asset', fileName: 'models/blocks/' + digest + '.bin', source })
         // Produce a self-contained reader. Data is inserted on the device,
         // never in a build, and the reader has no network access.
         const entry = Object.values(bundle).find(
